@@ -83,7 +83,7 @@ enum ShallowCheckResult {
 
 /// A unique identifier for a file that can be used instead of retaining the full path.
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
-pub struct SourceFileID(usize);
+pub struct SourceFileID(u32);
 
 /// A summary of a source code file
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -92,19 +92,30 @@ pub struct SourceFileInfo {
     pub id: SourceFileID,
 }
 
-impl SourceFileInfo {
+impl SourceFileID {
     // Allow the ID counter to be set for a thread from the SourceHierTree.
     thread_local! {
-        static NEXT_ID: RefCell<usize> = const { RefCell::new(0) };
+        static NEXT_ID: RefCell<u32> = const { RefCell::new(0) };
     }
 
-    pub fn new(language: SourceLanguage) -> Self {
+    /// Allocate the next ID from the counter for the tree being synced.
+    fn next() -> Self {
         Self::NEXT_ID.with(|next_id| {
             let mut inner = next_id.borrow_mut();
             let id = SourceFileID(*inner);
-            *inner += 1;
-            Self { language, id }
+            // IDs are never reused, but a tree would need billions of changed files to run out.
+            *inner = inner.checked_add(1).expect("ran out of source file IDs");
+            id
         })
+    }
+}
+
+impl SourceFileInfo {
+    pub fn new(language: SourceLanguage) -> Self {
+        Self {
+            language,
+            id: SourceFileID::next(),
+        }
     }
 }
 
@@ -115,7 +126,9 @@ pub enum SourceHierContent {
         info: SourceFileInfo,
         last_modified_time: SystemTime,
     },
-    UnsupportedFile {},
+    UnsupportedFile {
+        id: SourceFileID,
+    },
     Directory {
         entries: BTreeMap<OsString, SourceHierNode>,
     },
@@ -189,7 +202,9 @@ impl SourceHierContent {
                                 },
                             },
                         },
-                        None => Self::UnsupportedFile {},
+                        None => Self::UnsupportedFile {
+                            id: SourceFileID::next(),
+                        },
                     }
                 } else {
                     Self::Unknown {}
@@ -306,7 +321,24 @@ impl SourceHierContent {
                     });
                     return changed;
                 }
-                _ => Self::from(path, latest_meta, gi),
+                _ => {
+                    // The directory is gone or can't be read, so everything in it is too.
+                    for (name, node) in entries.iter() {
+                        node.deleted(path, name, deleted_events);
+                    }
+                    Self::from(path, latest_meta, gi)
+                }
+            },
+            // Whether a file is supported only depends on its path, so a file stays unsupported
+            // unless this build supports its language.
+            SourceHierContent::UnsupportedFile { id } => match latest_content {
+                ShallowCheckResult::File { .. } if SourceLanguage::from_path(path).is_none() => {
+                    return false
+                }
+                _ => {
+                    deleted_events.push(ScanEvent::DeletedFile(PathBuf::from(path), *id));
+                    Self::from(path, latest_meta, gi)
+                }
             },
             _ => Self::from(path, latest_meta, gi),
         };
@@ -381,7 +413,9 @@ impl SourceHierNode {
                         },
                         None => Self {
                             last_scan_time: None,
-                            content: SourceHierContent::UnsupportedFile {},
+                            content: SourceHierContent::UnsupportedFile {
+                                id: SourceFileID::next(),
+                            },
                         },
                     }
                 } else {
@@ -416,7 +450,9 @@ impl SourceHierNode {
             SourceHierContent::File { info, .. } => {
                 deleted_events.push(ScanEvent::DeletedFile(path.join(name), info.id))
             }
-            SourceHierContent::UnsupportedFile { .. } => {}
+            SourceHierContent::UnsupportedFile { id } => {
+                deleted_events.push(ScanEvent::DeletedFile(path.join(name), *id))
+            }
             SourceHierContent::Directory { entries } => {
                 let dir_path = path.join(name);
                 for (child_name, node) in entries {
@@ -444,8 +480,11 @@ impl SourceHierNode {
 /// An event when iterating over the value returned by the [`scan()`](SourceHierTree::scan())
 /// method.
 #[derive(Debug, Serialize, Deserialize)]
+#[allow(clippy::enum_variant_names)]
 pub enum ScanEvent {
     NewFile(PathBuf, SourceFileInfo),
+    /// A file in a language that is not scanned for log statements.
+    NewUnsupportedFile(PathBuf, SourceFileID),
     DeletedFile(PathBuf, SourceFileID),
 }
 
@@ -474,7 +513,10 @@ impl Iterator for TreeScanner<'_> {
                     Some(_) => {}
                     _ => return Some(ScanEvent::NewFile(cursor.curr_path, *info)),
                 },
-                SourceHierContent::UnsupportedFile { .. } => {}
+                SourceHierContent::UnsupportedFile { id } => match last_scan_time {
+                    Some(_) => {}
+                    _ => return Some(ScanEvent::NewUnsupportedFile(cursor.curr_path, *id)),
+                },
                 SourceHierContent::Directory { ref mut entries } => {
                     for child in entries.iter_mut() {
                         self.stack.push(TreeCursorMut {
@@ -504,7 +546,7 @@ pub struct SourceHierStats {
 pub struct SourceHierTree {
     pub root_path: PathBuf,
     pub root_node: SourceHierNode,
-    next_id: usize,
+    next_id: u32,
     #[serde(skip)]
     deleted_events: Vec<ScanEvent>,
     stats: SourceHierStats,
@@ -524,7 +566,7 @@ impl SourceHierTree {
     /// Synchronize the state of this tree with the file system.
     pub fn sync(&mut self) {
         let gi = IgnoreChain::for_ancestors_of(&self.root_path);
-        SourceFileInfo::NEXT_ID.with(|id_opt| {
+        SourceFileID::NEXT_ID.with(|id_opt| {
             *id_opt.borrow_mut() = self.next_id;
         });
         self.root_node.sync(
@@ -533,7 +575,7 @@ impl SourceHierTree {
             &mut self.deleted_events,
             &gi,
         );
-        self.next_id = SourceFileInfo::NEXT_ID.with(|id_opt| *id_opt.borrow());
+        self.next_id = SourceFileID::NEXT_ID.with(|id_opt| *id_opt.borrow());
         self.stats = self.compute_stats();
     }
 
@@ -590,36 +632,6 @@ impl SourceHierTree {
         retval
     }
 
-    /// Find every file with the given name, in any language, including the ones that are not
-    /// scanned for log statements.
-    pub fn find_by_name(&self, name: &OsStr) -> Vec<PathBuf> {
-        fn walk(node: &SourceHierNode, path: &mut PathBuf, name: &OsStr, accum: &mut Vec<PathBuf>) {
-            match &node.content {
-                SourceHierContent::File { .. } | SourceHierContent::UnsupportedFile {}
-                    if path.file_name() == Some(name) =>
-                {
-                    accum.push(path.clone());
-                }
-                SourceHierContent::Directory { entries } => {
-                    for (entry_name, child) in entries {
-                        path.push(entry_name);
-                        walk(child, path, name, accum);
-                        path.pop();
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut retval = vec![];
-        walk(
-            &self.root_node,
-            &mut self.root_path.clone(),
-            name,
-            &mut retval,
-        );
-        retval
-    }
-
     /// Visit every node in the hierarchy, depth-first, calling `f` on each.
     pub fn visit<F>(&self, mut f: F)
     where
@@ -660,7 +672,9 @@ impl SourceHierTree {
 
 #[cfg(test)]
 mod test {
-    use crate::source_hier::{ScanEvent, SourceFileID, SourceFileInfo, SourceHierTree};
+    use crate::source_hier::{
+        ScanEvent, SourceFileID, SourceFileInfo, SourceHierContent, SourceHierTree,
+    };
     use crate::SourceLanguage;
     use fs_extra::dir::copy;
     use fs_extra::dir::CopyOptions;
@@ -695,6 +709,9 @@ mod test {
             ScanEvent::DeletedFile(path, id) => {
                 ScanEvent::DeletedFile(path.file_name().unwrap().into(), id)
             }
+            ScanEvent::NewUnsupportedFile(path, id) => {
+                ScanEvent::NewUnsupportedFile(path.file_name().unwrap().into(), id)
+            }
         }
     }
 
@@ -702,6 +719,11 @@ mod test {
     fn test_with_resources_dir() {
         let tests_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
         let temp_test_dir = setup_test_environment(&tests_path);
+        // Only the sources are kept, so that the IDs in the snapshots do not change whenever a
+        // snapshot or a log file is added.
+        for dir in ["snapshots", "resources"] {
+            fs::remove_dir_all(temp_test_dir.path().join("tests").join(dir)).unwrap();
+        }
         fs::create_dir(temp_test_dir.path().join(".git")).unwrap();
         File::create_new(temp_test_dir.path().join(".git/config"))
             .unwrap()
@@ -754,6 +776,74 @@ mod test {
     }
 
     #[test]
+    fn test_unsupported_file_id() {
+        let temp_dir = tempdir().expect("Failed to create temporary directory");
+        let root = temp_dir.path();
+        File::create(root.join("a.rs"))
+            .unwrap()
+            .write_all(b"fn main() {}")
+            .unwrap();
+        File::create(root.join("notes.txt"))
+            .unwrap()
+            .write_all(b"notes")
+            .unwrap();
+
+        fn ids(tree: &SourceHierTree) -> (SourceFileID, SourceFileID) {
+            let mut file_id = None;
+            let mut unsupported_id = None;
+            tree.visit(|node| match &node.content {
+                SourceHierContent::File { info, .. } => file_id = Some(info.id),
+                SourceHierContent::UnsupportedFile { id } => unsupported_id = Some(*id),
+                _ => {}
+            });
+            (file_id.unwrap(), unsupported_id.unwrap())
+        }
+
+        let mut tree = SourceHierTree::from(root);
+        tree.sync();
+        let (file_id, unsupported_id) = ids(&tree);
+        assert_ne!(file_id, unsupported_id);
+        let events: Vec<ScanEvent> = tree.scan().map(redact_event).collect();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ScanEvent::NewUnsupportedFile(path, id) if path == Path::new("notes.txt") && *id == unsupported_id
+        )));
+
+        tree.sync();
+        assert_eq!(ids(&tree), (file_id, unsupported_id));
+        assert_eq!(tree.scan().count(), 0);
+
+        fs::remove_file(root.join("notes.txt")).unwrap();
+        tree.sync();
+        let events: Vec<ScanEvent> = tree.scan().map(redact_event).collect();
+        assert!(matches!(
+            events.as_slice(),
+            [ScanEvent::DeletedFile(path, id)] if path == Path::new("notes.txt") && *id == unsupported_id
+        ));
+    }
+
+    #[test]
+    fn test_dir_replaced_by_file() {
+        let temp_dir = tempdir().expect("Failed to create temporary directory");
+        let root = temp_dir.path();
+        fs::create_dir(root.join("docs")).unwrap();
+        fs::write(root.join("docs/a.md"), "a").unwrap();
+        let mut tree = SourceHierTree::from(root);
+        tree.sync();
+        assert_eq!(tree.scan().count(), 1);
+
+        fs::remove_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs"), "docs").unwrap();
+        tree.sync();
+        let events: Vec<ScanEvent> = tree.scan().map(redact_event).collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ScanEvent::DeletedFile(path, _) if path == Path::new("a.md")
+        )));
+    }
+
+    #[test]
     fn test_mark_unscanned() {
         let temp_dir = tempdir().expect("Failed to create temporary directory");
         let root = temp_dir.path();
@@ -780,6 +870,7 @@ mod test {
             .scan()
             .map(|event| match event {
                 ScanEvent::NewFile(path, _) => path,
+                ScanEvent::NewUnsupportedFile(path, _) => panic!("unexpected new {:?}", path),
                 ScanEvent::DeletedFile(path, _) => panic!("unexpected delete of {:?}", path),
             })
             .collect();
@@ -845,7 +936,7 @@ mod test {
                 ScanEvent::NewFile(path, _) => {
                     Some(path.file_name().unwrap().to_string_lossy().to_string())
                 }
-                ScanEvent::DeletedFile(..) => None,
+                ScanEvent::NewUnsupportedFile(..) | ScanEvent::DeletedFile(..) => None,
             })
             .collect();
         names.sort();

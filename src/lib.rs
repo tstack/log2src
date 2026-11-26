@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::ops::{Deref, Range};
@@ -160,7 +160,7 @@ pub enum CacheEntrySchema {
 /// The revision value is a simple way to invalidate the cache entries by changing the number.
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Revision {
-    #[serde(rename = "64")]
+    #[serde(rename = "69")]
     Current,
 }
 
@@ -355,6 +355,112 @@ impl StatementsInFile {
     }
 }
 
+/// A file found by [`LogMatcher::find_file()`]: the root it is under, its ID in that root's
+/// tree and its path.
+#[derive(Clone, Debug)]
+pub struct FoundFile<'a> {
+    pub root: &'a SourceTree,
+    pub id: SourceFileID,
+    pub path: PathBuf,
+}
+
+/// Every file found in a tree, in any language and whether or not it could be read, so that
+/// [`LogMatcher::find_file()`] can find any file without walking the tree.  The files are kept
+/// by name with the directory they are in, relative to the root, and each directory is stored
+/// once, since most of them hold several files.  The names are kept as they are, since they
+/// might not be UTF-8.
+#[derive(Serialize, Deserialize, Debug, Default)]
+struct FileIndex {
+    /// The directories with files, relative to the root.
+    dirs: Vec<OsString>,
+    /// The index of each of `dirs`, to add files.  It isn't cached, so it is rebuilt when a file
+    /// is first added after loading.
+    #[serde(skip)]
+    dir_ids: HashMap<OsString, u32>,
+    /// The files by name, with their IDs and the indexes of their directories.
+    files: HashMap<OsString, Vec<(SourceFileID, u32)>>,
+}
+
+impl FileIndex {
+    /// The directory of a root that is a file itself.
+    const ROOT_FILE: u32 = u32::MAX;
+
+    /// Add the file at `path`, under `root_path`.  A file that could not be read is scanned
+    /// again on the next run with the same ID, so it is only added once.
+    fn add(&mut self, root_path: &Path, path: &Path, id: SourceFileID) {
+        let (Some(name), Ok(rel_path)) = (path.file_name(), path.strip_prefix(root_path)) else {
+            return;
+        };
+        let dir = match rel_path.parent() {
+            None => Self::ROOT_FILE,
+            Some(dir) => {
+                if self.dir_ids.len() != self.dirs.len() {
+                    self.dir_ids = (0..)
+                        .zip(&self.dirs)
+                        .map(|(index, dir)| (dir.clone(), index))
+                        .collect();
+                }
+                let dir = dir.as_os_str();
+                match self.dir_ids.get(dir) {
+                    Some(index) => *index,
+                    None => {
+                        let index = self.dirs.len() as u32;
+                        self.dirs.push(dir.to_os_string());
+                        self.dir_ids.insert(dir.to_os_string(), index);
+                        index
+                    }
+                }
+            }
+        };
+        let files = self.files.entry(name.to_os_string()).or_default();
+        if !files.iter().any(|(elem, _)| *elem == id) {
+            files.push((id, dir));
+        }
+    }
+
+    /// Remove the file at `path`.  Its directory is kept, since it usually has other files and
+    /// the directories are only a small part of the index.
+    fn remove(&mut self, path: &Path, id: SourceFileID) {
+        let Some(name) = path.file_name() else {
+            return;
+        };
+        if let Some(files) = self.files.get_mut(name) {
+            files.retain(|(elem, _)| *elem != id);
+            if files.is_empty() {
+                self.files.remove(name);
+            }
+        }
+    }
+
+    /// The files named `name` under `root_path`, with their IDs, and the directory and the
+    /// subdirectory they are in, which are joined with the name for their paths.
+    fn get<'a>(
+        &'a self,
+        root_path: &'a Path,
+        name: &'a OsStr,
+    ) -> impl Iterator<Item = (SourceFileID, &'a Path, &'a Path)> + 'a {
+        self.files
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(move |(id, dir)| match self.dirs.get(*dir as usize) {
+                Some(dir) => (*id, root_path, Path::new(dir)),
+                None => (
+                    *id,
+                    root_path.parent().unwrap_or(Path::new("")),
+                    Path::new(""),
+                ),
+            })
+    }
+}
+
+impl<'a> FoundFile<'a> {
+    /// The log statements in the file, if it has any.
+    pub fn statements(&self) -> Option<&'a StatementsInFile> {
+        self.root.files_with_statements.get(&self.id)
+    }
+}
+
 /// Collection of individual source files under a root path
 #[derive(Serialize, Deserialize, Debug)]
 pub struct SourceTree {
@@ -364,6 +470,8 @@ pub struct SourceTree {
     /// to the source file IDs to speed up matches.
     #[serde(skip)]
     pub file_name_to_sources: HashMap<String, Vec<SourceFileID>>,
+    /// Every file found in the tree, see [`FileIndex`].
+    found_files: FileIndex,
     /// Finds the candidate statements for matching all of a log message: the logging calls.
     /// The prefilters are reset whenever the statements change and built the first time they
     /// are needed, since building them for a big tree takes a while and the statements usually
@@ -1723,13 +1831,18 @@ fn to_cached_name(path: &Path) -> String {
 pub struct ExtractLogSummary {
     pub deleted: u64,
     pub new: u64,
+    /// The files in languages that are not scanned that were added or deleted, which only
+    /// change the index of files used by [`LogMatcher::find_file()`].
+    pub unsupported: u64,
     /// Problems encountered while reading source files.
     pub errors: Vec<LogError>,
 }
 
 impl ExtractLogSummary {
     pub fn changes(&self) -> u64 {
-        self.new.saturating_add(self.deleted)
+        self.new
+            .saturating_add(self.deleted)
+            .saturating_add(self.unsupported)
     }
 }
 
@@ -1748,7 +1861,10 @@ impl LogMatcher {
     /// A relative path with directories, like a Java package's, has to match at least the file
     /// and the directory it is in: `com/foo/Bar.java` is not `com/other/Bar.java`.  A Windows
     /// path, like `C:\src\App\Program.cs` in a .NET trace, is read with `\` as the separator.
-    pub fn find_file(&self, path: &Path) -> Option<PathBuf> {
+    ///
+    /// Only the files indexed by [`Self::extract_log_statements()`], or loaded with them from a
+    /// cache, are found: after just [`Self::discover_sources()`], nothing is.
+    pub fn find_file(&self, path: &Path) -> Option<FoundFile<'_>> {
         let windows_path = Self::from_windows_path(path);
         let path = windows_path.as_deref().unwrap_or(path);
         let names: Vec<_> = path
@@ -1758,34 +1874,51 @@ impl LogMatcher {
                 _ => None,
             })
             .collect();
-        let file_name = names.last()?;
-        let mut candidates: Vec<_> = self
-            .roots
-            .values()
-            .flat_map(|root| root.tree.find_by_name(file_name))
-            .map(|found| {
-                let matched = found
-                    .components()
-                    .rev()
+        let file_name = *names.last()?;
+        // Files are compared by their directories without building their paths, since there can
+        // be a lot of files with a common name, like `Makefile`.  They all have the same name.
+        fn dir_cmp((lbase, ldir): (&Path, &Path), (rbase, rdir): (&Path, &Path)) -> Ordering {
+            let lhs = lbase.components().chain(ldir.components());
+            lhs.cmp(rbase.components().chain(rdir.components()))
+        }
+        // The number of trailing components that match, how many files match that many, and the
+        // first of them by path, so that the result does not depend on the order of the roots.
+        let mut best: Option<(usize, usize, &SourceTree, SourceFileID, &Path, &Path)> = None;
+        for root in self.roots.values() {
+            for (id, base, dir) in root.found_files.get(&root.tree.root_path, file_name) {
+                let len = std::iter::once(Component::Normal(file_name))
+                    .chain(dir.components().rev())
+                    .chain(base.components().rev())
                     .zip(names.iter().rev())
                     .take_while(|(comp, name)| comp.as_os_str() == **name)
                     .count();
-                (matched, found)
-            })
-            .collect();
-        // Sort by longest match and then by path so that the result does not depend on the
-        // order of the roots.
-        candidates.sort_by(|lhs, rhs| rhs.0.cmp(&lhs.0).then_with(|| lhs.1.cmp(&rhs.1)));
-        let mut iter = candidates.into_iter();
-        let (best_len, best) = iter.next()?;
+                match &mut best {
+                    Some((best_len, ..)) if len < *best_len => {}
+                    Some((best_len, count, best_root, best_id, best_base, best_dir))
+                        if len == *best_len =>
+                    {
+                        *count += 1;
+                        if dir_cmp((base, dir), (*best_base, *best_dir)).is_lt() {
+                            (*best_root, *best_id, *best_base, *best_dir) = (root, id, base, dir);
+                        }
+                    }
+                    _ => best = Some((len, 1, root, id, base, dir)),
+                }
+            }
+        }
+        let (best_len, count, root, id, base, dir) = best?;
         if !path.has_root() && best_len < names.len().min(2) {
             // Only the file name is the same, and the path's directories say where it is.
             return None;
         }
-        match iter.next() {
-            Some((next_len, _)) if next_len == best_len && best_len < names.len() => None,
-            _ => Some(best),
+        if count > 1 && best_len < names.len() {
+            return None;
         }
+        Some(FoundFile {
+            root,
+            id,
+            path: base.join(dir).join(file_name),
+        })
     }
 
     /// `path` with `/` for `\` and without its drive letter, if it's a Windows path: it has
@@ -1977,6 +2110,7 @@ impl LogMatcher {
                     tree: SourceHierTree::from(&path),
                     files_with_statements: HashMap::new(),
                     file_name_to_sources: HashMap::new(),
+                    found_files: FileIndex::default(),
                     log_prefilter: OnceLock::new(),
                     fallback_prefilter: OnceLock::new(),
                     find_prefilter: OnceLock::new(),
@@ -2049,13 +2183,26 @@ impl LogMatcher {
             let mut new_files = Vec::with_capacity(new_files);
             for event in events {
                 match event {
-                    ScanEvent::NewFile(path, info) => new_files.push((path, info)),
-                    ScanEvent::DeletedFile(_path, id) => {
-                        retval.deleted += 1;
-                        coll.files_with_statements.remove(&id);
-                        coll.file_name_to_sources.values_mut().for_each(|ids| {
-                            ids.retain_mut(|elem| *elem != id);
-                        });
+                    ScanEvent::NewFile(path, info) => {
+                        coll.found_files.add(&coll.tree.root_path, &path, info.id);
+                        new_files.push((path, info));
+                    }
+                    ScanEvent::NewUnsupportedFile(path, id) => {
+                        retval.unsupported += 1;
+                        coll.found_files.add(&coll.tree.root_path, &path, id);
+                    }
+                    ScanEvent::DeletedFile(path, id) => {
+                        if SourceLanguage::from_path(&path).is_some() {
+                            retval.deleted += 1;
+                        } else {
+                            retval.unsupported += 1;
+                        }
+                        if coll.files_with_statements.remove(&id).is_some() {
+                            coll.file_name_to_sources.values_mut().for_each(|ids| {
+                                ids.retain_mut(|elem| *elem != id);
+                            });
+                        }
+                        coll.found_files.remove(&path, id);
                     }
                 }
             }
@@ -4692,9 +4839,11 @@ class Balancer {
             Some((8, vars(&[("node", "/etc/key.pem"), ("name", "proxy")])))
         );
 
-        // From the cache, the constants are resolved again.
+        // From the cache, the constants are resolved again.  The cache is outside of the root,
+        // so it is not a new file there.
+        let cache_dir = tempfile::tempdir().unwrap();
         let cache = Cache {
-            location: temp_dir.path().join("cache"),
+            location: cache_dir.path().join("cache"),
         };
         let tracker = ProgressTracker::new();
         matcher.cache_to(&cache, &tracker).unwrap();
@@ -4799,6 +4948,10 @@ class Balancer {
         let once = count(&matcher);
         assert!(once > 0);
         assert_eq!(matcher.find_source_file_statements(&caller).len(), 1);
+        // A file with statements has its path without walking the tree.
+        let found = matcher.find_file(&caller).unwrap();
+        assert_eq!(found.path, caller);
+        assert!(found.statements().is_some());
 
         // The child added after the parent is already covered.
         let mut matcher = LogMatcher::new();
@@ -9695,6 +9848,7 @@ void dissect(void) {
             tree: SourceHierTree::from(Path::new("in-mem")),
             files_with_statements: HashMap::new(),
             file_name_to_sources: HashMap::new(),
+            found_files: FileIndex::default(),
             log_prefilter: OnceLock::new(),
             fallback_prefilter: OnceLock::new(),
             find_prefilter: OnceLock::new(),
@@ -10556,6 +10710,7 @@ int main(int argc, char *argv[]) {
             tree: SourceHierTree::from(Path::new("in-mem")),
             files_with_statements: HashMap::new(),
             file_name_to_sources: HashMap::new(),
+            found_files: FileIndex::default(),
             log_prefilter: OnceLock::new(),
             fallback_prefilter: OnceLock::new(),
             find_prefilter: OnceLock::new(),
@@ -10610,6 +10765,7 @@ void f(const char *key, int value) {
             tree: SourceHierTree::from(Path::new("in-mem")),
             files_with_statements: HashMap::new(),
             file_name_to_sources: HashMap::new(),
+            found_files: FileIndex::default(),
             log_prefilter: OnceLock::new(),
             fallback_prefilter: OnceLock::new(),
             find_prefilter: OnceLock::new(),
@@ -10919,9 +11075,9 @@ java.lang.IllegalStateException: simulated failure for demo
         }
         let mut log_matcher = LogMatcher::new();
         log_matcher.add_root(dir.path()).unwrap();
-        assert!(log_matcher
-            .discover_sources(&ProgressTracker::new())
-            .is_empty());
+        let tracker = ProgressTracker::new();
+        assert!(log_matcher.discover_sources(&tracker).is_empty());
+        log_matcher.extract_log_statements(&tracker);
         (dir, log_matcher)
     }
 
@@ -10929,7 +11085,8 @@ java.lang.IllegalStateException: simulated failure for demo
     fn test_find_file() {
         let (dir, log_matcher) = find_file_matcher();
         let root = dir.path().canonicalize().unwrap();
-        let canon = |path: Option<PathBuf>| path.map(|path| path.canonicalize().unwrap());
+        let canon =
+            |found: Option<FoundFile>| found.map(|found| found.path.canonicalize().unwrap());
         let main_go = Some(root.join("cmd/server/main.go"));
 
         // Files in languages that are not scanned for log statements are found too.
@@ -10946,10 +11103,9 @@ java.lang.IllegalStateException: simulated failure for demo
             canon(log_matcher.find_file(Path::new("/build/agent/work/cmd/server/main.go"))),
             main_go
         );
-        assert_eq!(
-            log_matcher.find_file(Path::new("cmd/server/missing.go")),
-            None
-        );
+        assert!(log_matcher
+            .find_file(Path::new("cmd/server/missing.go"))
+            .is_none());
 
         let foo_bar = Some(root.join("src/main/java/com/foo/Bar.java"));
         // The longest matching suffix wins.
@@ -10958,13 +11114,17 @@ java.lang.IllegalStateException: simulated failure for demo
             foo_bar
         );
         // Both Bar.java files match only by name, so it is ambiguous.
-        assert_eq!(log_matcher.find_file(Path::new("com/zzz/Bar.java")), None);
+        assert!(log_matcher
+            .find_file(Path::new("com/zzz/Bar.java"))
+            .is_none());
         // A bare name is matched completely by both, so the first one is picked.
         assert_eq!(canon(log_matcher.find_file(Path::new("Bar.java"))), foo_bar);
 
         // A relative path's directories say where the file is: the only main.go is in another
         // directory, so it isn't this one.
-        assert_eq!(log_matcher.find_file(Path::new("net/other/main.go")), None);
+        assert!(log_matcher
+            .find_file(Path::new("net/other/main.go"))
+            .is_none());
         // An absolute path from another machine can fall back to the file name alone.
         assert_eq!(
             canon(log_matcher.find_file(Path::new("/build/agent/main.go"))),
@@ -10978,6 +11138,120 @@ java.lang.IllegalStateException: simulated failure for demo
         assert_eq!(
             canon(log_matcher.find_file(Path::new(r"cmd\server\main.go"))),
             main_go
+        );
+    }
+
+    /// Files that can't be read and names that aren't UTF-8 or that contain a `\\` are found,
+    /// and unsupported files are counted as changes so that the cache is written.
+    #[cfg(unix)]
+    #[test]
+    fn test_find_file_any_name() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        let locked = root.join("src/locked.c");
+        fs::write(&locked, "void f(void) {}\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let latin1 = root.join("src").join(OsStr::from_bytes(b"caf\xe9.c"));
+        // Some file systems, like APFS, refuse names that aren't UTF-8.
+        let latin1 = fs::write(&latin1, "void g(void) {}\n").ok().map(|_| latin1);
+        let backslash = root.join("src/a\\b.c");
+        fs::write(
+            &backslash,
+            "void h(int x) {\n    printf(\"hello %d\\n\", x);\n}\n",
+        )
+        .unwrap();
+        fs::write(root.join("notes.txt"), "notes\n").unwrap();
+
+        let tracker = ProgressTracker::new();
+        let mut log_matcher = LogMatcher::new();
+        log_matcher.add_root(&root).unwrap();
+        assert!(log_matcher.discover_sources(&tracker).is_empty());
+        let summary = log_matcher.extract_log_statements(&tracker);
+        let readable = fs::File::open(&locked).is_ok();
+        assert_eq!(summary.errors.is_empty(), readable);
+        assert_eq!(summary.unsupported, 1);
+
+        fn found(matcher: &LogMatcher, path: &Path) -> Option<PathBuf> {
+            matcher.find_file(path).map(|found| found.path.to_owned())
+        }
+        assert_eq!(found(&log_matcher, &locked), Some(locked.clone()));
+        if let Some(latin1) = &latin1 {
+            assert_eq!(found(&log_matcher, latin1), Some(latin1.clone()));
+        }
+        assert_eq!(found(&log_matcher, &backslash), Some(backslash.clone()));
+        assert!(log_matcher
+            .find_file(&backslash)
+            .unwrap()
+            .statements()
+            .is_some());
+        assert_eq!(
+            found(&log_matcher, &root.join("notes.txt")),
+            Some(root.join("notes.txt"))
+        );
+
+        // The unreadable file is tried again, and is still only indexed once.
+        assert!(log_matcher.discover_sources(&tracker).is_empty());
+        log_matcher.extract_log_statements(&tracker);
+        let coll = log_matcher.roots.values().next().unwrap();
+        assert_eq!(coll.found_files.files[OsStr::new("locked.c")].len(), 1);
+
+        fs::remove_file(root.join("notes.txt")).unwrap();
+        assert!(log_matcher.discover_sources(&tracker).is_empty());
+        let summary = log_matcher.extract_log_statements(&tracker);
+        assert_eq!(summary.unsupported, 1);
+        assert!(summary.changes() > 0);
+        assert_eq!(found(&log_matcher, &root.join("notes.txt")), None);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    /// The directories are stored once, also after loading the cache, and a root can be a file.
+    #[test]
+    fn test_find_file_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("root");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.c"), "void f(void) {}\n").unwrap();
+        fs::write(root.join("top.c"), "void g(void) {}\n").unwrap();
+        let cache = Cache {
+            location: dir.path().join("cache"),
+        };
+        let tracker = ProgressTracker::new();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(&root).unwrap();
+        assert!(matcher.discover_sources(&tracker).is_empty());
+        matcher.extract_log_statements(&tracker);
+        matcher.cache_to(&cache, &tracker).unwrap();
+
+        let mut cached = LogMatcher::new();
+        cached.add_root(&root).unwrap();
+        assert!(cached.load_from_cache(&cache, &tracker).is_empty());
+        fs::write(root.join("src/b.txt"), "notes\n").unwrap();
+        assert!(cached.discover_sources(&tracker).is_empty());
+        cached.extract_log_statements(&tracker);
+        let coll = cached.roots.values().next().unwrap();
+        assert_eq!(
+            coll.found_files.dirs,
+            [OsString::new(), OsString::from("src")]
+        );
+        for path in [
+            root.join("src/a.c"),
+            root.join("src/b.txt"),
+            root.join("top.c"),
+        ] {
+            assert_eq!(cached.find_file(&path).map(|found| found.path), Some(path));
+        }
+
+        let mut single = LogMatcher::new();
+        single.add_root(&root.join("top.c")).unwrap();
+        assert!(single.discover_sources(&tracker).is_empty());
+        single.extract_log_statements(&tracker);
+        assert_eq!(
+            single.find_file(Path::new("top.c")).map(|found| found.path),
+            Some(root.join("top.c"))
         );
     }
 

@@ -598,8 +598,8 @@ fn run_statements(cli: &Cli, args: &StatementsArgs) -> miette::Result<()> {
             let Some(found) = log_matcher.find_file(path) else {
                 return Err(miette!("cannot find source file \"{}\"", path.display()));
             };
-            log_matcher
-                .find_source_file_statements(&found)
+            found
+                .statements()
                 .into_iter()
                 .flat_map(|sif| sif.statements())
                 .collect()
@@ -681,7 +681,7 @@ fn run_locate(cli: &Cli, args: &LocateArgs) -> miette::Result<()> {
         let found = log_matcher.find_file(path);
         let result = json!({
             "path": path.to_string_lossy(),
-            "file": found.map(|found| found.to_string_lossy().to_string()),
+            "file": found.map(|found| found.path.to_string_lossy().to_string()),
         });
         if !print_json(&result) {
             break;
