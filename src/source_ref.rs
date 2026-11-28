@@ -737,6 +737,8 @@ struct LazyMatchers {
     relaxed_pattern: OnceLock<Option<Regex>>,
     /// The literal text before the first placeholder, see `leading_literal()`.
     leading_literal: OnceLock<Option<String>>,
+    /// The runs of whitespace in the literal text, see `literal_whitespace_runs()`.
+    literal_whitespace_runs: OnceLock<usize>,
 }
 
 /// The index in `vars` of the expression for each argument, in the order the placeholders
@@ -1591,6 +1593,38 @@ impl Statement {
     }
 
     /// Check if `body` matches this statement with a non-empty value for every placeholder.
+    /// The runs of whitespace in the literal text that are between other text in a message
+    /// from this statement: all of them but one at the start of the message or at its end.  A
+    /// message that the pattern matches with more runs than this has whitespace in a value.
+    pub(crate) fn literal_whitespace_runs(&self) -> usize {
+        *self.lazy.literal_whitespace_runs.get_or_init(|| {
+            let last = self.segments.len().saturating_sub(1);
+            let mut runs = 0;
+            for (index, segment) in self.segments.iter().enumerate() {
+                let pieces = regex_literal_pieces(segment);
+                for (piece_index, piece) in pieces.iter().enumerate() {
+                    let mut in_ws = false;
+                    for (pos, c) in piece.char_indices() {
+                        if c.is_whitespace() {
+                            // A run at the start of the message is not between other text.
+                            if !in_ws && !(index == 0 && piece_index == 0 && pos == 0) {
+                                runs += 1;
+                            }
+                            in_ws = true;
+                        } else {
+                            in_ws = false;
+                        }
+                    }
+                    // Nor is one at its end, after the last placeholder.
+                    if in_ws && index == last && piece_index == pieces.len() - 1 {
+                        runs -= 1;
+                    }
+                }
+            }
+            runs
+        })
+    }
+
     pub(crate) fn matches_without_empty_values(&self, body: &str) -> bool {
         if self.kinds.is_empty() {
             return self.pattern().is_match(body);

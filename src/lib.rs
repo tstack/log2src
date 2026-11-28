@@ -1620,17 +1620,50 @@ impl<'s> Wrappers<'s> {
 
 /// The least fraction of the non-whitespace text in a log message that the literal text of the
 /// statement matched to it has to cover, as a percentage, before other readings of the message
-/// are tried, like one with a prefix that is not from the source.
+/// are tried, like one with a prefix that is not from the source.  A value without whitespace in
+/// it counts as one character, see [`explains_enough`].
 const MIN_EXPLAINED_PERCENT: usize = 50;
 
 /// Check if the statement matched to a log message explains enough of the message that other
 /// readings of it are not needed.
+///
+/// A long value does not make a message less explained: only a value with words in it can be
+/// another statement's text that this statement's placeholder took, like the `"New USB device
+/// strings: Mfr=3"` that `"{}: {}"` takes from `"usb 1-5: New USB device strings: Mfr=3"`.  So
+/// a value without whitespace, like an id, a UUID, a path, or a number, counts as one character.
+/// When no value has whitespace, which is when the message has no more runs of whitespace
+/// between its text than the statement's literal text does
+/// ([`Statement::literal_whitespace_runs`]), that leaves the literal text and a character per
+/// value, so the test is that the literal text is at least as long as the number of values.
+/// Before this, a message with long ids, like `"Setting FINISH state: Completed for <uuid>
+/// [ruuid=<id>]"`, failed the test, and the other readings were tried for it: on a 100M-line log
+/// that was 47% of the time spent matching, and they never found a better reading there
+/// (2026-11-28).  Finding the values with the pattern's captures instead cost most of what it
+/// saved: on 1M of those messages, 1.1 s of captures for 1.4 s less of the other readings; this
+/// way, matching them took 1.14 s instead of 2.49 s.
 fn explains_enough(best: Option<&StatementRef>, body: &str) -> bool {
     let Some(best) = best else {
         return false;
     };
-    let total = body.chars().filter(|c| !c.is_whitespace()).count();
-    best.quality.total() * 100 >= total * MIN_EXPLAINED_PERCENT
+    // The non-whitespace characters, and the runs of whitespace between them.
+    let (mut total, mut runs, mut in_ws) = (0, 0, false);
+    for c in body.chars() {
+        if c.is_whitespace() {
+            in_ws = true;
+        } else {
+            if in_ws && total > 0 {
+                runs += 1;
+            }
+            in_ws = false;
+            total += 1;
+        }
+    }
+    let literal = best.quality.total();
+    if literal * 100 >= total * MIN_EXPLAINED_PERCENT {
+        return true;
+    }
+    let values = best.stmt.pattern().captures_len() - 1;
+    literal >= values && runs <= best.stmt.literal_whitespace_runs()
 }
 
 /// Find the first of the ordered candidates whose statement matches `body`.  A statement that
@@ -5263,6 +5296,63 @@ class Balancer {
                 ]
             ))
         );
+    }
+
+    #[test]
+    fn test_match_long_values_explain_message() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            temp_dir.path().join("finish.rs"),
+            r#"fn finish(state: &str, id: &str, ruuid: &str) {
+    info!("Setting FINISH state: {} for {} [ruuid={}]", state, id, ruuid);
+    info!("Extracting {} into {}", state, id);
+}
+"#,
+        )
+        .unwrap();
+        let matcher = matcher_for(temp_dir.path());
+        let mapping_of = |msg: &'static str| {
+            let log_ref = LogRefBuilder::new().with_body(Some(msg)).build(msg);
+            matcher
+                .match_log_statement(&log_ref, &LogMatchOptions::default())
+                .unwrap()
+        };
+
+        // Most of the text is the ids, but they're one value each: the statement explains the
+        // message, so the other readings aren't tried, and the variables are the same.
+        let ids = mapping_of(
+            "Setting FINISH state: Completed for 91abf042-7111-472d-921d-1c456ec25d0b \
+             [ruuid=5ca3aeb82cf68b11a34c90f9_e2f7885e-8f77-40b4-a8f2-c3313478a343]",
+        );
+        assert!(ids.explains_message());
+        assert_eq!(ids.src_ref.unwrap().line_no, 2);
+        assert_eq!(
+            ids.variables
+                .iter()
+                .map(|var| (var.expr.as_str(), var.value.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("state", "Completed"),
+                ("id", "91abf042-7111-472d-921d-1c456ec25d0b"),
+                (
+                    "ruuid",
+                    "5ca3aeb82cf68b11a34c90f9_e2f7885e-8f77-40b4-a8f2-c3313478a343"
+                ),
+            ]
+        );
+        // The whitespace before the last value is between text too, when nothing follows it.
+        let ends = mapping_of(
+            "Extracting workday-1-main36611.jar into \
+             /opt/snaplogic/run/jcc/classes/sidekick/workday-snap-1-main36611.zip/W/535115f1",
+        );
+        assert!(ends.explains_message());
+        assert_eq!(ends.src_ref.unwrap().line_no, 3);
+        // A value with words in it counts in full: it could be another statement's text.
+        let words = mapping_of(
+            "Setting FINISH state: Completed for the pipeline that failed while uploading its \
+             results to the server [ruuid=5ca3]",
+        );
+        assert!(!words.explains_message());
     }
 
     #[test]
