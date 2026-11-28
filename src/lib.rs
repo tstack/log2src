@@ -387,9 +387,9 @@ impl FileIndex {
 
     /// Add the file at `path`, under `root_path`.  A file that could not be read is scanned
     /// again on the next run with the same ID, so it is only added once.
-    fn add(&mut self, root_path: &Path, path: &Path, id: SourceFileID) {
+    fn add(&mut self, root_path: &Path, path: &Path, id: SourceFileID) -> bool {
         let (Some(name), Ok(rel_path)) = (path.file_name(), path.strip_prefix(root_path)) else {
-            return;
+            return false;
         };
         let dir = match rel_path.parent() {
             None => Self::ROOT_FILE,
@@ -413,9 +413,11 @@ impl FileIndex {
             }
         };
         let files = self.files.entry(name.to_os_string()).or_default();
-        if !files.iter().any(|(elem, _)| *elem == id) {
-            files.push((id, dir));
+        if files.iter().any(|(elem, _)| *elem == id) {
+            return false;
         }
+        files.push((id, dir));
+        true
     }
 
     /// Remove the file at `path`.  Its directory is kept, since it usually has other files and
@@ -514,6 +516,10 @@ pub struct SourceTree {
     /// The languages of the files with statements under this root.  Rebuilt with `log_calls`.
     #[serde(skip)]
     pub languages: BTreeSet<SourceLanguage>,
+    /// Set after the first cache lookup or extraction. Loading a cache entry after that could
+    /// overwrite the live tree.
+    #[serde(skip)]
+    skip_cache_load: bool,
 }
 
 /// A logging function/macro/method, like `ws_debug` or `logger.info`, and the levels of the
@@ -1826,6 +1832,8 @@ fn candidate_key(
 #[derive(Default)]
 pub struct LogMatcher {
     roots: HashMap<PathBuf, SourceTree>,
+    /// See [`LogMatcher::generation()`].
+    generation: u64,
 }
 
 /// Options for matching log statements.
@@ -1858,7 +1866,7 @@ fn to_cached_name(path: &Path) -> String {
     )
 }
 
-/// A summary of the work done by extract_log_statements().  Useful for knowing if there were
+/// The files that [`LogMatcher::refresh()`] found changed.  Useful for knowing if there were
 /// any changes that need to be saved to the cache.
 #[derive(Default, Debug)]
 pub struct ExtractLogSummary {
@@ -1869,6 +1877,33 @@ pub struct ExtractLogSummary {
     pub unsupported: u64,
     /// Problems encountered while reading source files.
     pub errors: Vec<LogError>,
+}
+
+/// What [`LogMatcher::refresh()`] did.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct RefreshSummary {
+    /// Problems loading the cache, like an entry from an older version.  Most are advice: the
+    /// root's files are extracted instead.
+    pub cache_errors: Vec<LogError>,
+    /// The files that changed, with the problems finding or reading them.
+    pub extract: ExtractLogSummary,
+}
+
+impl RefreshSummary {
+    pub fn changes(&self) -> u64 {
+        self.extract.changes()
+    }
+}
+
+/// What [`LogMatcher::add_root()`] changed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AddRootSummary {
+    /// Whether the path became a root.  False when an existing root already covers it.
+    pub added: bool,
+    /// The existing roots under the path, which it replaced.
+    pub replaced: Vec<PathBuf>,
 }
 
 impl ExtractLogSummary {
@@ -1895,8 +1930,8 @@ impl LogMatcher {
     /// and the directory it is in: `com/foo/Bar.java` is not `com/other/Bar.java`.  A Windows
     /// path, like `C:\src\App\Program.cs` in a .NET trace, is read with `\` as the separator.
     ///
-    /// Only the files indexed by [`Self::extract_log_statements()`], or loaded with them from a
-    /// cache, are found: after just [`Self::discover_sources()`], nothing is.
+    /// Only the files indexed by [`Self::refresh()`] are found: after just [`Self::add_root()`],
+    /// nothing is.
     pub fn find_file(&self, path: &Path) -> Option<FoundFile<'_>> {
         let windows_path = Self::from_windows_path(path);
         let path = windows_path.as_deref().unwrap_or(path);
@@ -2009,9 +2044,9 @@ impl LogMatcher {
         Ok(decoded_root)
     }
 
-    /// Try to load SourceTrees from the cache for each root.
+    /// Try to load SourceTrees from the cache for roots that have yet to be looked up or scanned.
     #[must_use]
-    pub fn load_from_cache(&mut self, cache: &Cache, tracker: &ProgressTracker) -> Vec<LogError> {
+    fn load_from_cache(&mut self, cache: &Cache, tracker: &ProgressTracker) -> Vec<LogError> {
         tracker.begin_step(format!(
             "Loading cached log statements from: {}",
             cache.location.display()
@@ -2023,7 +2058,11 @@ impl LogMatcher {
             .into_iter()
             .map(|(root_path, old_root)| {
                 let cached_path = cache.location.join(to_cached_name(&root_path));
-                let size = fs::metadata(&cached_path).map_or(0, |meta| meta.len());
+                let size = if old_root.skip_cache_load {
+                    0
+                } else {
+                    fs::metadata(&cached_path).map_or(0, |meta| meta.len())
+                };
                 (root_path, old_root, cached_path, size)
             })
             .collect();
@@ -2032,9 +2071,15 @@ impl LogMatcher {
         let mut found = 0;
         let mut not_found = 0;
         let mut skipped = 0;
+        let mut current = 0;
         for (root_path, old_root, cached_path, size) in entries {
+            if old_root.skip_cache_load {
+                current += 1;
+                self.roots.insert(root_path, old_root);
+                continue;
+            }
             let start = work_guard.completed();
-            let new_root = if let Ok(file) = File::open(&cached_path) {
+            let mut new_root = if let Ok(file) = File::open(&cached_path) {
                 let reader = ProgressReader::new(file, &work_guard);
                 match Self::load_cache_entry(&cached_path, reader) {
                     Ok(new_root) => {
@@ -2051,13 +2096,17 @@ impl LogMatcher {
                 not_found += 1;
                 old_root
             };
+            new_root.skip_cache_load = true;
             self.roots.insert(root_path, new_root);
             // An entry that was skipped will not have been read all the way through.
             work_guard.inc(size.saturating_sub(work_guard.completed() - start));
         }
+        if found > 0 {
+            self.generation += 1;
+        }
         tracker.end_step(format!(
-            "found {}; skipped {}; not found {}",
-            found, skipped, not_found
+            "found {}; skipped {}; not found {}; already checked or scanned {}",
+            found, skipped, not_found, current
         ));
 
         retval
@@ -2126,35 +2175,72 @@ impl LogMatcher {
         self.statements().next().is_none()
     }
 
+    /// A number that changes whenever the roots, their statements, or the files found under them
+    /// might have changed: when a root is added, and when [`Self::refresh()`] loads a cache entry
+    /// or finds new, changed, or deleted files.  A caller that keeps something derived from the
+    /// statements, like which statement each log message came from, only has to redo it when
+    /// this changes.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Bring the statements up to date with the source under the roots: load the cached
+    /// statements of the roots that have not been looked up yet, when given a cache, find the
+    /// files under the roots, and extract the statements from the new and changed ones.  Then
+    /// the statements for calls through wrappers are derived again and the prefilters built.
+    /// The cache is not written: call [`Self::cache_to()`] when the summary has changes.
+    pub fn refresh(&mut self, cache: Option<&Cache>, tracker: &ProgressTracker) -> RefreshSummary {
+        let mut retval = RefreshSummary::default();
+        if let Some(cache) = cache {
+            retval.cache_errors = self.load_from_cache(cache, tracker);
+        }
+        let mut errors = self.discover_sources(tracker);
+        retval.extract = self.extract_log_statements(tracker);
+        errors.append(&mut retval.extract.errors);
+        retval.extract.errors = errors;
+        retval
+    }
+
     /// Add a source root path
     /// Add a directory to search for source files.  A path under an existing root
     /// is already covered and ignored.  Existing roots under the new path are
     /// replaced by it, so a file is only ever in one root; otherwise its statements
-    /// would be found (and reported) once per root.
-    pub fn add_root(&mut self, path: &Path) -> Result<(), LogError> {
+    /// would be found (and reported) once per root.  The summary says what changed,
+    /// so a caller knows if there's anything new to load or scan.
+    pub fn add_root(&mut self, path: &Path) -> Result<AddRootSummary, LogError> {
         let path = path.canonicalize().unwrap_or(path.to_owned());
-        if let Some(_existing_path) = self.match_path(&path) {
-        } else {
-            self.roots
-                .retain(|existing_path, _| !existing_path.starts_with(&path));
-            self.roots
-                .entry(path.to_owned())
-                .or_insert_with(|| SourceTree {
-                    tree: SourceHierTree::from(&path),
-                    files_with_statements: HashMap::new(),
-                    file_name_to_sources: HashMap::new(),
-                    found_files: FileIndex::default(),
-                    log_prefilter: OnceLock::new(),
-                    fallback_prefilter: OnceLock::new(),
-                    find_prefilter: OnceLock::new(),
-                    line_cache: RwLock::default(),
-                    files_by_name: RwLock::default(),
-                    learned_prefixes: RwLock::default(),
-                    log_calls: BTreeMap::new(),
-                    languages: BTreeSet::new(),
-                });
+        let mut retval = AddRootSummary::default();
+        if self.match_path(&path).is_some() {
+            return Ok(retval);
         }
-        Ok(())
+        self.roots.retain(|existing_path, _| {
+            let under = existing_path.starts_with(&path);
+            if under {
+                retval.replaced.push(existing_path.clone());
+            }
+            !under
+        });
+        self.roots
+            .entry(path.to_owned())
+            .or_insert_with(|| SourceTree {
+                tree: SourceHierTree::from(&path),
+                files_with_statements: HashMap::new(),
+                file_name_to_sources: HashMap::new(),
+                found_files: FileIndex::default(),
+                log_prefilter: OnceLock::new(),
+                fallback_prefilter: OnceLock::new(),
+                find_prefilter: OnceLock::new(),
+                line_cache: RwLock::default(),
+                files_by_name: RwLock::default(),
+                learned_prefixes: RwLock::default(),
+                log_calls: BTreeMap::new(),
+                languages: BTreeSet::new(),
+                skip_cache_load: false,
+            });
+        self.generation += 1;
+        retval.added = true;
+        retval.replaced.sort();
+        Ok(retval)
     }
 
     /// Check if the given path is covered by any of the roots in this matcher.
@@ -2178,7 +2264,7 @@ impl LogMatcher {
 
     /// Traverse the roots looking for supported source files.
     #[must_use]
-    pub fn discover_sources(&mut self, tracker: &ProgressTracker) -> Vec<LogError> {
+    fn discover_sources(&mut self, tracker: &ProgressTracker) -> Vec<LogError> {
         tracker.begin_step("Finding source code".to_string());
         let pguard = tracker.doing_work(self.roots.len() as u64, "paths".to_string());
         self.roots.par_iter_mut().for_each(|(_path, coll)| {
@@ -2202,11 +2288,13 @@ impl LogMatcher {
     }
 
     /// Scan the source files looking for potential log statements.
-    pub fn extract_log_statements(&mut self, tracker: &ProgressTracker) -> ExtractLogSummary {
+    fn extract_log_statements(&mut self, tracker: &ProgressTracker) -> ExtractLogSummary {
         let mut retval = ExtractLogSummary::default();
         let mut ref_summary = MessageRefSummary::default();
         tracker.begin_step("Extracting log statements".to_string());
+        let mut indexed_file = false;
         self.roots.iter_mut().for_each(|(_path, coll)| {
+            coll.skip_cache_load = true;
             let events: Vec<ScanEvent> = coll.tree.scan().collect();
             let new_files = events
                 .iter()
@@ -2217,7 +2305,7 @@ impl LogMatcher {
             for event in events {
                 match event {
                     ScanEvent::NewFile(path, info) => {
-                        coll.found_files.add(&coll.tree.root_path, &path, info.id);
+                        indexed_file |= coll.found_files.add(&coll.tree.root_path, &path, info.id);
                         new_files.push((path, info));
                     }
                     ScanEvent::NewUnsupportedFile(path, id) => {
@@ -2311,6 +2399,9 @@ impl LogMatcher {
             ));
         }
         tracker.end_step(found);
+        if retval.changes() > 0 || indexed_file {
+            self.generation += 1;
+        }
 
         retval
     }
@@ -4888,6 +4979,109 @@ class Balancer {
         assert_eq!(balancer(&cached), balancer(&matcher));
     }
 
+    /// A scan that finds nothing new leaves the generation alone, and a root that was already
+    /// loaded isn't replaced by a cache entry that another process wrote since.
+    #[test]
+    fn test_generation_and_cache_reload() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("src");
+        write_message_tree(&root);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = Cache {
+            location: cache_dir.path().join("cache"),
+        };
+        let tracker = ProgressTracker::new();
+        let scan = |matcher: &mut LogMatcher| {
+            let summary = matcher.refresh(Some(&cache), &tracker);
+            assert!(summary.cache_errors.is_empty());
+            assert!(summary.extract.errors.is_empty());
+            summary.changes()
+        };
+
+        let mut matcher = LogMatcher::new();
+        assert_eq!(matcher.generation(), 0);
+        matcher.add_root(&root).unwrap();
+        assert!(scan(&mut matcher) > 0);
+        matcher.cache_to(&cache, &tracker).unwrap();
+        let generation = matcher.generation();
+        assert!(generation > 0);
+        let statements = matcher.statements().count();
+        assert!(statements > 0);
+
+        // Nothing changed.
+        assert!(!matcher.add_root(&root).unwrap().added);
+        assert_eq!(scan(&mut matcher), 0);
+        assert_eq!(matcher.generation(), generation);
+
+        // Another process caches the root without its statements; this one keeps its own.
+        let mut other = LogMatcher::new();
+        other.add_root(&root).unwrap();
+        other.cache_to(&cache, &tracker).unwrap();
+        assert_eq!(scan(&mut matcher), 0);
+        assert_eq!(matcher.generation(), generation);
+        assert_eq!(matcher.statements().count(), statements);
+
+        // A new file is a change.
+        let path = root.join("com/example/cc/More.java");
+        fs::write(&path, CALLER_SRC.replace("class Caller", "class More")).unwrap();
+        assert!(scan(&mut matcher) > 0);
+        assert!(matcher.generation() > generation);
+
+        // A matcher that adds the root later still starts from the cache.
+        matcher.cache_to(&cache, &tracker).unwrap();
+        let mut later = LogMatcher::new();
+        later.add_root(&root).unwrap();
+        assert!(later.load_from_cache(&cache, &tracker).is_empty());
+        assert_eq!(later.statements().count(), matcher.statements().count());
+    }
+
+    #[test]
+    fn test_first_cache_lookup_preserves_scanned_root() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("src");
+        write_message_tree(&root);
+        let cache = Cache {
+            location: temp_dir.path().join("cache"),
+        };
+        let tracker = ProgressTracker::new();
+        let mut empty = LogMatcher::new();
+        empty.add_root(&root).unwrap();
+        empty.cache_to(&cache, &tracker).unwrap();
+
+        let mut matcher = matcher_for(&root);
+        let statements = matcher.statements().count();
+        assert!(statements > 0);
+        let generation = matcher.generation();
+        assert!(matcher.load_from_cache(&cache, &tracker).is_empty());
+        assert_eq!(matcher.statements().count(), statements);
+        assert_eq!(matcher.generation(), generation);
+    }
+
+    #[test]
+    fn test_unreadable_new_file_changes_generation_once() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("new.c");
+        fs::write(&path, "").unwrap();
+        let tracker = ProgressTracker::new();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(temp_dir.path()).unwrap();
+        assert!(matcher.discover_sources(&tracker).is_empty());
+        assert!(matcher.find_file(Path::new("new.c")).is_none());
+        // Remove the file between discovery and extraction to make opening it fail.
+        fs::remove_file(&path).unwrap();
+
+        let generation = matcher.generation();
+        let summary = matcher.extract_log_statements(&tracker);
+        assert_eq!(summary.errors.len(), 1);
+        assert_eq!(summary.changes(), 0);
+        assert!(matcher.find_file(Path::new("new.c")).is_some());
+        assert!(matcher.generation() > generation);
+
+        let generation = matcher.generation();
+        assert_eq!(matcher.extract_log_statements(&tracker).errors.len(), 1);
+        assert_eq!(matcher.generation(), generation);
+    }
+
     /// Get the totals of the deterministic work reported to the listener so far.
     fn work_totals(listener: &progress::ProgressListener) -> Vec<(u64, String)> {
         let mut retval = Vec::new();
@@ -4974,8 +5168,15 @@ class Balancer {
 
         // The parent added after the child replaces it.
         let mut matcher = LogMatcher::new();
-        matcher.add_root(&src).unwrap();
-        matcher.add_root(&project).unwrap();
+        assert!(matcher.add_root(&src).unwrap().added);
+        let summary = matcher.add_root(&project).unwrap();
+        assert!(summary.added);
+        assert_eq!(summary.replaced, vec![src.canonicalize().unwrap()]);
+        // Adding a root again changes nothing.
+        assert_eq!(
+            matcher.add_root(&project).unwrap(),
+            AddRootSummary::default()
+        );
         assert!(matcher.discover_sources(&tracker).is_empty());
         matcher.extract_log_statements(&tracker);
         let once = count(&matcher);
@@ -4988,8 +5189,8 @@ class Balancer {
 
         // The child added after the parent is already covered.
         let mut matcher = LogMatcher::new();
-        matcher.add_root(&project).unwrap();
-        matcher.add_root(&src).unwrap();
+        assert!(matcher.add_root(&project).unwrap().added);
+        assert!(!matcher.add_root(&src).unwrap().added);
         assert!(matcher.discover_sources(&tracker).is_empty());
         matcher.extract_log_statements(&tracker);
         assert_eq!(count(&matcher), once);
@@ -6025,6 +6226,22 @@ void start(void)
         )
         .unwrap();
         let matcher = matcher_for(temp_dir.path());
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = Cache {
+            location: cache_dir.path().join("cache"),
+        };
+        let tracker = ProgressTracker::new();
+        matcher.cache_to(&cache, &tracker).unwrap();
+        let mut cached = LogMatcher::new();
+        cached.add_root(temp_dir.path()).unwrap();
+        let summary = cached.refresh(Some(&cache), &tracker);
+        assert!(summary.cache_errors.is_empty());
+        assert!(summary.extract.errors.is_empty());
+        assert_eq!(summary.changes(), 0);
+        let generation = cached.generation();
+        assert_eq!(cached.refresh(Some(&cache), &tracker).changes(), 0);
+        assert_eq!(cached.generation(), generation);
+
         let matched = |msg: &str| {
             let log_ref = LogRefBuilder::new().with_body(Some(msg)).build(msg);
             let mapping = matcher
@@ -9947,6 +10164,7 @@ void dissect(void) {
             learned_prefixes: RwLock::default(),
             log_calls: BTreeMap::new(),
             languages: BTreeSet::new(),
+            skip_cache_load: false,
         };
         for sif in extract_logging(&codes, &ProgressTracker::new()) {
             tree.files_with_statements.insert(sif.id, sif);
@@ -10809,6 +11027,7 @@ int main(int argc, char *argv[]) {
             learned_prefixes: RwLock::default(),
             log_calls: BTreeMap::new(),
             languages: BTreeSet::new(),
+            skip_cache_load: false,
         };
         for sif in extract_logging(&[code], &ProgressTracker::new()) {
             tree.files_with_statements.insert(sif.id, sif);
@@ -10864,6 +11083,7 @@ void f(const char *key, int value) {
             learned_prefixes: RwLock::default(),
             log_calls: BTreeMap::new(),
             languages: BTreeSet::new(),
+            skip_cache_load: false,
         };
         for sif in extract_logging(&[code], &ProgressTracker::new()) {
             tree.files_with_statements.insert(sif.id, sif);

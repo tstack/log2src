@@ -361,10 +361,9 @@ fn main() {
     let tracker = ProgressTracker::new();
     let mut matcher = LogMatcher::new();
     matcher.add_root(Path::new(root)).unwrap();
-    let _ = matcher.discover_sources(&tracker);
     let start = Instant::now();
-    matcher.extract_log_statements(&tracker);
-    println!("extract: {:?}", start.elapsed());
+    let _ = matcher.refresh(None, &tracker);
+    println!("refresh (find and extract): {:?}", start.elapsed());
 
     let start = Instant::now();
     matcher.rebuild_prefilters();

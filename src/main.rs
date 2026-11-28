@@ -423,24 +423,18 @@ fn build_log_matcher(
         .ok()
         .filter(|_| cache_mode != CacheMode::Disabled);
 
-    if let Some(cache) = cache.as_ref().filter(|_| cache_mode != CacheMode::Rebuild) {
-        let res = log_matcher.load_from_cache(cache, tracker);
-        for err in res {
-            let report = Report::new(err);
-            if verbose
-                || report.severity().unwrap_or(miette::Severity::Error) != miette::Severity::Advice
-            {
-                eprintln!("{:?}", report);
-            }
+    let load_from = cache.as_ref().filter(|_| cache_mode != CacheMode::Rebuild);
+    let mut summary = log_matcher.refresh(load_from, tracker);
+    for err in summary.cache_errors.drain(..) {
+        let report = Report::new(err);
+        if verbose
+            || report.severity().unwrap_or(miette::Severity::Error) != miette::Severity::Advice
+        {
+            eprintln!("{:?}", report);
         }
     }
-
-    log_matcher
-        .discover_sources(tracker)
-        .into_iter()
-        .for_each(|err| eprintln!("{:?}", Report::new(err)));
-    let mut extract_summary = log_matcher.extract_log_statements(tracker);
-    extract_summary
+    summary
+        .extract
         .errors
         .drain(..)
         .for_each(|err| eprintln!("{:?}", Report::new(err)));
@@ -448,9 +442,7 @@ fn build_log_matcher(
         return Err(LogError::NoLogStatements.into());
     }
 
-    if extract_summary.changes() > 0
-        || matches!(cache_mode, CacheMode::ForceWrite | CacheMode::Rebuild)
-    {
+    if summary.changes() > 0 || matches!(cache_mode, CacheMode::ForceWrite | CacheMode::Rebuild) {
         if let Some(cache) = &cache {
             let res = log_matcher.cache_to(cache, tracker);
             if let Err(err) = res {
