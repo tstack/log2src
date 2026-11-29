@@ -663,6 +663,30 @@ impl SourceHierTree {
         }
     }
 
+    /// Give the file at the given path another ID, like the one it had before it was synced
+    /// again, when its contents turned out to be the same.
+    pub fn set_file_id(&mut self, path: &Path, id: SourceFileID) {
+        let Ok(sub_path) = path.strip_prefix(&self.root_path) else {
+            return;
+        };
+        let mut node = &mut self.root_node;
+        for component in sub_path.components() {
+            let Component::Normal(name) = component else {
+                return;
+            };
+            node = match &mut node.content {
+                SourceHierContent::Directory { entries } => match entries.get_mut(name) {
+                    Some(child) => child,
+                    None => return,
+                },
+                _ => return,
+            };
+        }
+        if let SourceHierContent::File { info, .. } = &mut node.content {
+            info.id = id;
+        }
+    }
+
     pub fn find_file(&self, path: &Path) -> Vec<(PathBuf, SourceFileInfo)> {
         let path_to_find = if path.is_absolute() {
             match path.strip_prefix(&self.root_path) {

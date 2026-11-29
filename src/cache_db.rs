@@ -342,6 +342,22 @@ impl CacheDb {
         Ok(retval)
     }
 
+    /// What the given revision extracted from the file with the given key, see
+    /// [`LoadedFile::extract`].
+    pub(crate) fn extract(
+        &self,
+        key: &FileKey,
+        revision: u32,
+    ) -> Result<Option<Option<Vec<u8>>>, LogError> {
+        self.conn
+            .prepare_cached("SELECT data FROM extracts WHERE key = ?1 AND revision = ?2")
+            .and_then(|mut stmt| {
+                stmt.query_row(params![&key.0[..], revision], |row| row.get(0))
+                    .optional()
+            })
+            .map_err(|err| read_error(&self.path, err))
+    }
+
     /// Start writing.  The write lock is taken right away, so another process that is saving
     /// the same root waits for this one instead of failing partway through.
     pub(crate) fn write(&mut self) -> Result<CacheWrite<'_>, LogError> {

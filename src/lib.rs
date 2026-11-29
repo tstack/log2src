@@ -13,6 +13,7 @@ use std::fs::File;
 use std::ops::{Deref, Range};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 use thiserror::Error;
 use tree_sitter::{Language, Query};
@@ -585,6 +586,8 @@ pub struct SourceTree {
     file_keys: HashMap<SourceFileID, FileKey>,
     /// What changed since the tree was loaded from the cache or saved to it.
     unsaved: Mutex<UnsavedChanges>,
+    /// The files that were modified right before they were read, see [`RACY_MODIFICATION`].
+    racy: HashSet<SourceFileID>,
 }
 
 /// The files of a [`SourceTree`] that need to be saved to the cache.
@@ -595,6 +598,9 @@ struct UnsavedChanges {
     all: bool,
     /// The paths, relative to the root, of the files that were added, changed or removed.
     paths: BTreeSet<PathBuf>,
+    /// The files whose statements were extracted, which need to be saved for their keys.  The
+    /// statements of the other files are already in the cache.
+    extracted: HashSet<SourceFileID>,
 }
 
 /// A logging function/macro/method, like `ws_debug` or `logger.info`, and the levels of the
@@ -915,7 +921,9 @@ impl SourceTree {
             unsaved: Mutex::new(UnsavedChanges {
                 all: true,
                 paths: BTreeSet::new(),
+                extracted: HashSet::new(),
             }),
+            racy: HashSet::new(),
         }
     }
 
@@ -946,7 +954,9 @@ impl SourceTree {
         };
         let config = bincode::config::standard();
         // Encoding the statements is most of the work for a big tree, so it's done in parallel.
-        type Encoded = (PathBuf, Option<(FileRow, Option<Vec<u8>>)>);
+        // A file's row, with its statements if they need to be saved, which are `None` if it
+        // has none.
+        type Encoded = (PathBuf, Option<(FileRow, Option<Option<Vec<u8>>>)>);
         let rows: Vec<Result<Encoded, LogError>> = entries
             .into_par_iter()
             .map(|(rel_path, entry)| {
@@ -959,15 +969,30 @@ impl SourceTree {
                     .copied()
                     .filter(|_| entry.scanned && entry.file.is_some());
                 let sif = key.and(self.files_with_statements.get(&entry.id));
-                let data = sif
-                    .map(|sif| bincode::serde::encode_to_vec(sif, config))
-                    .transpose()
-                    .map_err(cache_db::write_error)?;
+                let data = if unsaved.all || unsaved.extracted.contains(&entry.id) {
+                    let data = sif
+                        .map(|sif| bincode::serde::encode_to_vec(sif, config))
+                        .transpose()
+                        .map_err(cache_db::write_error)?;
+                    Some(data)
+                } else {
+                    None
+                };
+                // A file that might have changed after it was read is saved with a modified
+                // time that it can't have, so that it is read again the next time.
+                let racy = self.racy.contains(&entry.id);
                 let row = FileRow {
                     rel_path: entry.rel_path,
                     id: entry.id,
                     epoch: sif.map(|sif| sif.epoch),
-                    state: entry.file.map(|file| (file.last_modified_time, file.size)),
+                    state: entry.file.map(|file| {
+                        let modified = if racy {
+                            UNIX_EPOCH
+                        } else {
+                            file.last_modified_time
+                        };
+                        (modified, file.size)
+                    }),
                     key,
                 };
                 Ok((rel_path, Some((row, data))))
@@ -983,7 +1008,7 @@ impl SourceTree {
         for row in rows {
             match row? {
                 (_, Some((row, data))) => {
-                    if let Some(key) = &row.key {
+                    if let (Some(key), Some(data)) = (&row.key, data) {
                         tx.put_extract(key, CACHE_REVISION, data.as_deref())?;
                     }
                     tx.put_file(&row)?;
@@ -997,6 +1022,7 @@ impl SourceTree {
         tx.commit()?;
         unsaved.all = false;
         unsaved.paths.clear();
+        unsaved.extracted.clear();
         // The file the root was cached in before.
         let _ = fs::remove_file(cache.location.join(to_legacy_cached_name(root_path)));
         Ok(retval)
@@ -2330,6 +2356,41 @@ fn full_path(root_path: &Path, rel_path: &Path) -> PathBuf {
     }
 }
 
+/// How close to when a file was read its modified time can be for it to have possibly changed
+/// again afterwards without the time changing, on a file system that only keeps the time to
+/// the second, or two seconds for FAT.
+const RACY_MODIFICATION: Duration = Duration::from_secs(2);
+
+/// Whether a file that was modified at `modified` and read at `read_at` could have changed
+/// after it was read without its modified time changing.  A time with a fraction of a second
+/// is from a file system that keeps those, where that won't happen.
+fn is_racy(modified: SystemTime, read_at: SystemTime) -> bool {
+    let whole_seconds = modified
+        .duration_since(UNIX_EPOCH)
+        .is_ok_and(|since| since.subsec_nanos() == 0);
+    whole_seconds && modified + RACY_MODIFICATION >= read_at
+}
+
+/// A file that [`LogMatcher::extract_log_statements_with()`] read.
+enum NewFile {
+    /// The contents are the same as before the file changed, so it's put back with its old ID.
+    Unchanged {
+        path: PathBuf,
+        id: SourceFileID,
+        old_id: SourceFileID,
+        key: FileKey,
+        read_at: SystemTime,
+    },
+    Extracted {
+        path: PathBuf,
+        id: SourceFileID,
+        key: FileKey,
+        sif: Option<Box<StatementsInFile>>,
+        from_cache: bool,
+        read_at: SystemTime,
+    },
+}
+
 /// The name of the file that a root was cached in before there was a database for each one.
 fn to_legacy_cached_name(path: &Path) -> String {
     format!(
@@ -2344,6 +2405,12 @@ fn to_legacy_cached_name(path: &Path) -> String {
 pub struct ExtractLogSummary {
     pub deleted: u64,
     pub new: u64,
+    /// The new files whose statements were in the cache, by the key of their contents, so
+    /// they were not extracted.  They are counted in `new` too.
+    pub from_cache: u64,
+    /// The files whose modified time or size changed, but whose contents did not, so they kept
+    /// their statements.
+    pub unchanged: u64,
     /// The files in languages that are not scanned that were added or deleted, which only
     /// change the index of files used by [`LogMatcher::find_file()`].
     pub unsupported: u64,
@@ -2383,6 +2450,7 @@ impl ExtractLogSummary {
         self.new
             .saturating_add(self.deleted)
             .saturating_add(self.unsupported)
+            .saturating_add(self.unchanged)
     }
 }
 
@@ -2586,6 +2654,7 @@ impl LogMatcher {
             .unwrap_or_else(PoisonError::into_inner) = UnsavedChanges {
             all: false,
             paths: reassigned,
+            extracted: HashSet::new(),
         };
         retval.resolve_message_refs();
         retval.prune_log_calls();
@@ -2733,7 +2802,7 @@ impl LogMatcher {
             retval.cache_errors = self.load_from_cache(cache, tracker);
         }
         let mut errors = self.discover_sources(tracker);
-        retval.extract = self.extract_log_statements(tracker);
+        retval.extract = self.extract_log_statements_with(cache, tracker);
         errors.append(&mut retval.extract.errors);
         retval.extract.errors = errors;
         retval
@@ -2812,7 +2881,18 @@ impl LogMatcher {
     }
 
     /// Scan the source files looking for potential log statements.
+    #[cfg(test)]
     fn extract_log_statements(&mut self, tracker: &ProgressTracker) -> ExtractLogSummary {
+        self.extract_log_statements_with(None, tracker)
+    }
+
+    /// Scan the source files looking for potential log statements, getting what was extracted
+    /// from the files with the same contents from the cache, if there is one.
+    fn extract_log_statements_with(
+        &mut self,
+        cache: Option<&Cache>,
+        tracker: &ProgressTracker,
+    ) -> ExtractLogSummary {
         let mut retval = ExtractLogSummary::default();
         let mut ref_summary = MessageRefSummary::default();
         tracker.begin_step("Extracting log statements".to_string());
@@ -2826,6 +2906,10 @@ impl LogMatcher {
                 .count();
             let guard = tracker.doing_work(new_files as u64, "files".to_string());
             let mut new_files = Vec::with_capacity(new_files);
+            // The files that were removed, or changed, with their IDs and keys.  A changed file
+            // whose contents turn out to be the same is put back the way it was.
+            let mut removed: HashMap<PathBuf, (SourceFileID, Option<FileKey>)> = HashMap::new();
+            let mut removed_sifs: HashMap<SourceFileID, StatementsInFile> = HashMap::new();
             let unsaved = coll
                 .unsaved
                 .get_mut()
@@ -2849,68 +2933,181 @@ impl LogMatcher {
                         coll.found_files.add(&coll.tree.root_path, &path, id);
                     }
                     ScanEvent::DeletedFile(path, id) => {
+                        if let Some(sif) = coll.files_with_statements.remove(&id) {
+                            removed_sifs.insert(id, sif);
+                        }
+                        coll.racy.remove(&id);
+                        coll.found_files.remove(&path, id);
                         if SourceLanguage::from_path(&path).is_some() {
-                            retval.deleted += 1;
+                            removed.insert(path, (id, coll.file_keys.remove(&id)));
                         } else {
                             retval.unsupported += 1;
                         }
-                        if coll.files_with_statements.remove(&id).is_some() {
-                            coll.file_name_to_sources.values_mut().for_each(|ids| {
-                                ids.retain_mut(|elem| *elem != id);
-                            });
-                        }
-                        coll.file_keys.remove(&id);
-                        coll.found_files.remove(&path, id);
                     }
                 }
             }
+            // Removed in one pass, since every file can change at once, like after switching
+            // branches.
+            if !removed_sifs.is_empty() {
+                coll.file_name_to_sources.retain(|_, ids| {
+                    ids.retain(|id| !removed_sifs.contains_key(id));
+                    !ids.is_empty()
+                });
+            }
+            // What was extracted from the files with the same contents is in the cache, unless
+            // this is the first time the root is scanned.
+            let db = cache
+                .and_then(|cache| {
+                    CacheDb::open_existing(
+                        &cache.location.join(to_cached_name(&coll.tree.root_path)),
+                    )
+                    .ok()
+                    .flatten()
+                })
+                .map(Mutex::new);
+            let epoch = coll.tree.epoch();
             // Each file is read and extracted by the same worker, so the work is spread over all
             // of the threads and only the files being worked on are in memory.
-            type Extracted = (SourceFileID, FileKey, Option<StatementsInFile>);
-            let results: Vec<Result<Extracted, (PathBuf, LogError)>> = new_files
+            let results: Vec<Result<NewFile, (PathBuf, LogError)>> = new_files
                 .into_par_iter()
                 .map(|(path, info)| {
+                    let read_at = SystemTime::now();
                     let code = File::open(&path)
                         .map_err(|err| LogError::CannotReadSourceFile {
                             path: path.clone(),
                             source: Arc::new(err),
                         })
                         .and_then(|file| CodeSource::new(&path, info, file));
-                    match code {
-                        Ok(code) => Ok((
-                            code.info.id,
-                            code.key,
-                            extract_logging_guarded(std::slice::from_ref(&code), &guard).pop(),
-                        )),
+                    let code = match code {
+                        Ok(code) => code,
                         Err(err) => {
                             guard.inc(1);
-                            Err((path, err))
+                            return Err((path, err));
                         }
+                    };
+                    let id = code.info.id;
+                    let key = code.key;
+                    if let Some((old_id, _)) = removed
+                        .get(&path)
+                        .filter(|(_, old_key)| *old_key == Some(key))
+                    {
+                        guard.inc(1);
+                        return Ok(NewFile::Unchanged {
+                            path,
+                            id,
+                            old_id: *old_id,
+                            key,
+                            read_at,
+                        });
                     }
+                    let cached = db.as_ref().and_then(|db| {
+                        let data = db
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .extract(&key, CACHE_REVISION)
+                            .ok()??;
+                        match data {
+                            None => Some(None),
+                            Some(data) => {
+                                let config = bincode::config::standard();
+                                let (mut sif, _) = bincode::serde::decode_from_slice::<
+                                    StatementsInFile,
+                                    _,
+                                >(&data, config)
+                                .ok()?;
+                                sif.path = code.filename.clone();
+                                sif.id = id;
+                                Some(Some(sif))
+                            }
+                        }
+                    });
+                    let from_cache = cached.is_some();
+                    let sif = match cached {
+                        Some(sif) => {
+                            guard.inc(1);
+                            sif
+                        }
+                        None => extract_logging_guarded(std::slice::from_ref(&code), &guard).pop(),
+                    };
+                    Ok(NewFile::Extracted {
+                        path,
+                        id,
+                        key,
+                        sif: sif.map(Box::new),
+                        from_cache,
+                        read_at,
+                    })
                 })
                 .collect();
+            drop(db);
             let mut unreadable: Vec<PathBuf> = Vec::new();
             for result in results {
-                match result {
-                    Ok((id, key, sif)) => {
+                let (path, id, key, read_at) = match result {
+                    Ok(NewFile::Unchanged {
+                        path,
+                        id,
+                        old_id,
+                        key,
+                        read_at,
+                    }) => {
+                        retval.unchanged += 1;
+                        removed.remove(&path);
+                        coll.tree.set_file_id(&path, old_id);
+                        coll.found_files.remove(&path, id);
+                        coll.found_files.add(&coll.tree.root_path, &path, old_id);
+                        if let Some(sif) = removed_sifs.remove(&old_id) {
+                            sif.to_lookup_pair().into_iter().for_each(|(name, sid)| {
+                                coll.file_name_to_sources.entry(name).or_default().push(sid);
+                            });
+                            coll.files_with_statements.insert(old_id, sif);
+                        }
+                        (path, old_id, key, read_at)
+                    }
+                    Ok(NewFile::Extracted {
+                        path,
+                        id,
+                        key,
+                        sif,
+                        from_cache,
+                        read_at,
+                    }) => {
                         retval.new += 1;
-                        coll.file_keys.insert(id, key);
-                        if let Some(mut sif) = sif {
+                        if from_cache {
+                            retval.from_cache += 1;
+                        } else {
+                            unsaved.extracted.insert(id);
+                        }
+                        if let Some(mut sif) = sif.map(|sif| *sif) {
                             // The file's ID was given out by this tree as it is now, since a
                             // file with statements from earlier is kept with its old ID.
-                            sif.epoch = coll.tree.epoch();
+                            sif.epoch = epoch;
                             sif.to_lookup_pair().into_iter().for_each(|(name, sid)| {
                                 coll.file_name_to_sources.entry(name).or_default().push(sid);
                             });
                             coll.files_with_statements.insert(sif.id, sif);
                         }
+                        (path, id, key, read_at)
                     }
                     Err((path, err)) => {
                         retval.errors.push(err);
                         unreadable.push(path);
+                        continue;
                     }
+                };
+                coll.file_keys.insert(id, key);
+                // A file that was changed right before it was read could have been changed
+                // again right after without its modified time changing, if the file system
+                // only keeps it to the second.
+                let modified = coll
+                    .tree
+                    .entry(rel_path(&coll.tree.root_path, &path))
+                    .and_then(|entry| entry.file)
+                    .map(|file| file.last_modified_time);
+                if modified.is_some_and(|modified| is_racy(modified, read_at)) {
+                    coll.racy.insert(id);
                 }
             }
+            retval.deleted += removed.len() as u64;
             // The scan marked these as done, but they need to be retried on the next run.
             unreadable
                 .iter()
@@ -6149,6 +6346,120 @@ void report(const char *first, const char *second) {
         matcher.cache_to(&cache, &tracker).unwrap();
         assert!(entry_path.exists());
         assert_eq!(fs::read_to_string(&other_path).unwrap(), "another layout");
+    }
+
+    /// Set the modified time of a file.
+    fn set_mtime(path: &Path, mtime: SystemTime) {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
+    /// A file whose modified time changed, but whose contents did not, keeps its statements
+    /// and their IDs, in this process and in the next one.
+    #[test]
+    fn test_touched_file_is_unchanged() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("src");
+        write_c_file(&root, "a.c", "alpha");
+        let cache = Cache {
+            location: temp_dir.path().join("cache"),
+        };
+        let tracker = ProgressTracker::new();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(&root).unwrap();
+        matcher.refresh(Some(&cache), &tracker);
+        matcher.cache_to(&cache, &tracker).unwrap();
+        let alpha = id_of(&matcher, "alpha");
+
+        let later = SystemTime::now() + Duration::from_millis(5500);
+        set_mtime(&root.join("a.c"), later);
+        let summary = matcher.refresh(Some(&cache), &tracker).extract;
+        assert_eq!((summary.new, summary.deleted, summary.unchanged), (0, 0, 1));
+        assert_eq!(id_of(&matcher, "alpha"), alpha);
+        assert_eq!(matcher.find_file(Path::new("a.c")).unwrap().id, {
+            let id: StatementId = alpha.parse().unwrap();
+            id.file
+        });
+        assert_eq!(save_count(&matcher, &cache), 1);
+
+        // The next process has the new modified time.
+        let mut other = LogMatcher::new();
+        other.add_root(&root).unwrap();
+        assert_eq!(other.refresh(Some(&cache), &tracker).changes(), 0);
+        assert_eq!(text_of(&other, &alpha), text_of(&matcher, &alpha));
+    }
+
+    /// A file that is changed back, like by switching branches, has its statements loaded from
+    /// the cache instead of extracted again.
+    #[test]
+    fn test_changed_back_file_is_from_cache() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("src");
+        write_c_file(&root, "a.c", "alpha");
+        let cache = Cache {
+            location: temp_dir.path().join("cache"),
+        };
+        let tracker = ProgressTracker::new();
+        let load = || {
+            let mut matcher = LogMatcher::new();
+            matcher.add_root(&root).unwrap();
+            let summary = matcher.refresh(Some(&cache), &tracker);
+            matcher.cache_to(&cache, &tracker).unwrap();
+            (matcher, summary.extract)
+        };
+        let (first, _) = load();
+        let alpha = id_of(&first, "alpha");
+
+        write_c_file(&root, "a.c", "bravo");
+        let (_, summary) = load();
+        assert_eq!((summary.new, summary.from_cache), (1, 0));
+
+        write_c_file(&root, "a.c", "alpha");
+        let (matcher, summary) = load();
+        assert_eq!((summary.new, summary.from_cache), (1, 1));
+        let texts: Vec<String> = matcher.statements().map(|stmt| stmt.text.clone()).collect();
+        assert_eq!(texts, ["\"alpha %d\\n\""]);
+        // The file changed, so the statement has a new ID.
+        assert_ne!(id_of(&matcher, "alpha"), alpha);
+        assert_eq!(text_of(&matcher, &alpha), None);
+    }
+
+    /// A file that was modified right before it was read, on a file system that only keeps
+    /// the second, is read again by the next process, in case it changed again after.
+    #[test]
+    fn test_racy_file_is_read_again() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("src");
+        write_c_file(&root, "a.c", "alpha");
+        write_c_file(&root, "b.c", "bravo");
+        let whole_second = |time: SystemTime| {
+            let since = time.duration_since(UNIX_EPOCH).unwrap();
+            UNIX_EPOCH + Duration::from_secs(since.as_secs())
+        };
+        set_mtime(&root.join("a.c"), whole_second(SystemTime::now()));
+        set_mtime(
+            &root.join("b.c"),
+            whole_second(SystemTime::now()) - Duration::from_secs(60),
+        );
+        let cache = Cache {
+            location: temp_dir.path().join("cache"),
+        };
+        let tracker = ProgressTracker::new();
+        let load = || {
+            let mut matcher = LogMatcher::new();
+            matcher.add_root(&root).unwrap();
+            let summary = matcher.refresh(Some(&cache), &tracker);
+            matcher.cache_to(&cache, &tracker).unwrap();
+            summary.extract
+        };
+        assert_eq!(load().new, 2);
+        // Only the file that was modified right before it was read.
+        let summary = load();
+        assert_eq!((summary.new, summary.unchanged), (0, 1));
     }
 
     #[test]
