@@ -347,6 +347,13 @@ pub(crate) fn learned_prefix_starts<'a>(
         .filter(move |start| prefix_end(message, *start).is_some())
 }
 
+/// The places in `message` where text after a prefix could start, see [`prefix_end`], in order.
+pub(crate) fn prefix_starts(message: &str) -> impl Iterator<Item = usize> + '_ {
+    (1..=MAX_PREFIX_LEN.min(message.len()))
+        .filter(|start| message.is_char_boundary(*start))
+        .filter(|start| prefix_end(message, *start).is_some())
+}
+
 pub(crate) fn prefix_end(message: &str, start: usize) -> Option<usize> {
     let before = message.get(..start)?;
     let trimmed = before.trim_end();
@@ -410,11 +417,8 @@ impl<'s> Finder<'s> {
             // The places a prefix can end are few, so each statement only has to be checked
             // for starting at one of them, and once all of them were found, the rest of the
             // statements do not have to be checked.
-            let mut places: Vec<(usize, bool)> = (1..=MAX_PREFIX_LEN.min(message.len()))
-                .filter(|start| message.is_char_boundary(*start))
-                .filter(|start| prefix_end(message, *start).is_some())
-                .map(|start| (start, false))
-                .collect();
+            let mut places: Vec<(usize, bool)> =
+                prefix_starts(message).map(|start| (start, false)).collect();
             let mut remaining = places.len();
             for stmt in self
                 .statements

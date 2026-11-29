@@ -93,6 +93,16 @@ pub struct SourceFileInfo {
 }
 
 impl SourceFileID {
+    /// The number of the ID, for writing out a [`crate::StatementId`].
+    pub(crate) fn to_raw(self) -> u32 {
+        self.0
+    }
+
+    /// The ID with the given number, from a [`crate::StatementId`] that was written out.
+    pub(crate) fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
     // Allow the ID counter to be set for a thread from the SourceHierTree.
     thread_local! {
         static NEXT_ID: RefCell<u32> = const { RefCell::new(0) };
@@ -108,6 +118,20 @@ impl SourceFileID {
             id
         })
     }
+}
+
+/// A random number for [`SourceHierTree::epoch()`].
+fn new_epoch() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    // `RandomState` is seeded randomly for each process, and differently for each new one.
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos()),
+    );
+    hasher.write_u32(std::process::id());
+    hasher.finish()
 }
 
 impl SourceFileInfo {
@@ -547,6 +571,11 @@ pub struct SourceHierTree {
     pub root_path: PathBuf,
     pub root_node: SourceHierNode,
     next_id: u32,
+    /// Tells apart the IDs that this tree gives out from the ones that the same tree, as another
+    /// process loaded it from the cache, or one built again from scratch, gives out, since those
+    /// count from the same `next_id`, or from 0.  See [`Self::epoch()`].
+    #[serde(skip, default = "new_epoch")]
+    epoch: u64,
     #[serde(skip)]
     deleted_events: Vec<ScanEvent>,
     stats: SourceHierStats,
@@ -558,9 +587,19 @@ impl SourceHierTree {
             root_path: path.to_path_buf(),
             root_node: SourceHierNode::stub(),
             next_id: 0,
+            epoch: new_epoch(),
             deleted_events: Vec::new(),
             stats: SourceHierStats::default(),
         }
+    }
+
+    /// A random number for the file IDs that this tree gives out from now on: a file's ID with
+    /// the epoch it was given out in names that file, and only it, in any process, for as long
+    /// as the file is unchanged.  It is different each time the tree is built or loaded from the
+    /// cache, so two processes that load the same cache entry, and both give out the next ID to
+    /// a different file, don't give the same file ID and epoch to both.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Synchronize the state of this tree with the file system.

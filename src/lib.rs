@@ -160,7 +160,7 @@ pub enum CacheEntrySchema {
 /// The revision value is a simple way to invalidate the cache entries by changing the number.
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Revision {
-    #[serde(rename = "69")]
+    #[serde(rename = "70")]
     Current,
 }
 
@@ -253,6 +253,8 @@ pub struct StatementsInFile {
     pub path: String,
     pub language: SourceLanguage,
     id: SourceFileID,
+    /// The [`SourceHierTree::epoch()`] that `id` was given out in, for [`StatementId`].
+    epoch: u64,
     /// The statements with a string-literal message.  Use `statements()` to also get the ones
     /// whose message is a constant.
     log_statements: Vec<Statement>,
@@ -271,6 +273,14 @@ pub struct StatementsInFile {
     /// matching, not listed with the other statements.
     #[serde(skip)]
     derived_statements: Vec<Statement>,
+    /// The [`content_key()`] of each of `resolved_statements` and `derived_statements`, for
+    /// [`StatementId`].  Unlike the statements with a string-literal message, which only depend
+    /// on this file, the others come and go with other files, so their places in the lists do
+    /// not name them. Set by `rekey()` after rebuilding and classifying the statements.
+    #[serde(skip)]
+    resolved_keys: Vec<u64>,
+    #[serde(skip)]
+    derived_keys: Vec<u64>,
     /// The Linux kernel continuations without any literal text, like `pr_cont(" %s", x)` or
     /// `pr_cont("\n")`, which are not matched to log messages on their own, but are joined to
     /// the line that an earlier statement started, see `join_continued_lines()`.
@@ -343,6 +353,73 @@ impl StatementsInFile {
             self.derived_statements.get(index - derived_start)
         }?;
         Some(StatementRef { file: self, stmt })
+    }
+
+    /// The index in `matchable_statements()` of a statement in this file, or `None` if it is
+    /// not one of them.
+    fn index_of(&self, stmt: &Statement) -> Option<usize> {
+        let addr = stmt as *const Statement as usize;
+        let size = size_of::<Statement>();
+        let mut base = 0;
+        for stmts in [
+            &self.log_statements,
+            &self.resolved_statements,
+            &self.derived_statements,
+        ] {
+            let start = stmts.as_ptr() as usize;
+            if (start..start + stmts.len() * size).contains(&addr) {
+                return Some(base + (addr - start) / size);
+            }
+            base += stmts.len();
+        }
+        None
+    }
+
+    /// The kind and slot, see [`StatementId`], of the statement at `index` in
+    /// `matchable_statements()`.
+    fn key_at(&self, index: usize) -> Option<(StatementKind, u64)> {
+        debug_assert_eq!(self.resolved_keys.len(), self.resolved_statements.len());
+        debug_assert_eq!(self.derived_keys.len(), self.derived_statements.len());
+        let resolved_start = self.log_statements.len();
+        let derived_start = resolved_start + self.resolved_statements.len();
+        if index < resolved_start {
+            Some((StatementKind::Literal, index as u64))
+        } else if index < derived_start {
+            let key = self.resolved_keys.get(index - resolved_start)?;
+            Some((StatementKind::Resolved, *key))
+        } else {
+            let key = self.derived_keys.get(index - derived_start)?;
+            Some((StatementKind::Derived, *key))
+        }
+    }
+
+    /// The index in `matchable_statements()` of the statement with the kind and slot, see
+    /// [`StatementId`].  Two resolved or derived statements with the same key are the same
+    /// statement, as far as matching goes, so the first is taken.
+    fn index_for(&self, kind: StatementKind, slot: u64) -> Option<usize> {
+        let resolved_start = self.log_statements.len();
+        let derived_start = resolved_start + self.resolved_statements.len();
+        match kind {
+            StatementKind::Literal => usize::try_from(slot)
+                .ok()
+                .filter(|index| *index < resolved_start),
+            StatementKind::Resolved => self
+                .resolved_keys
+                .iter()
+                .position(|key| *key == slot)
+                .map(|pos| resolved_start + pos),
+            StatementKind::Derived => self
+                .derived_keys
+                .iter()
+                .position(|key| *key == slot)
+                .map(|pos| derived_start + pos),
+        }
+    }
+
+    /// Compute `resolved_keys` and `derived_keys` for the statements in the lists now.
+    fn rekey(&mut self) {
+        self.resolved_keys = self.resolved_statements.iter().map(content_key).collect();
+        self.derived_keys = self.derived_statements.iter().map(content_key).collect();
     }
 
     fn to_lookup_pair(&self) -> Option<(String, SourceFileID)> {
@@ -975,6 +1052,77 @@ impl SourceTree {
                     Some((src_ref, start, score))
                 })
             })
+        })
+    }
+
+    /// The part of a log message's body that a statement, which matched the message, produced,
+    /// for [`LogMatcher::extract_variables()`].  The match chose between the readings of the
+    /// message with all of its statements, which is not done again, so this looks for the
+    /// reading that the match most likely chose with only this statement: all of the body, if
+    /// the statement explains enough of it and the values fit, then after a prefix that was
+    /// learned for the statement, then the statement's piece of a reading of the body, like
+    /// after a prefix that was not learned yet, or the start of a chain, then all of the body
+    /// anyway, and, when the statement does not match all of it, after any place that a prefix
+    /// could end, like for a statement that starts with whitespace, and then the lines at the start
+    /// of the body, like for a Python `logger.exception()`, whose message is followed by a
+    /// traceback that the match read as other messages.  A chain whose other messages
+    /// are from other statements is otherwise missed, like `"Checking ext4: /dev/sda1"` from `"Checking
+    /// %s"` and `"%s: %s"`, so the value is the rest of the message, `"ext4: /dev/sda1"`.
+    fn statement_text<'b>(
+        &self,
+        src_ref: StatementRef,
+        id: StatementID,
+        body: &'b str,
+    ) -> Option<&'b str> {
+        let pattern = src_ref.pattern();
+        let fits = |text: &str| {
+            match_stats::record_pattern_check();
+            pattern.is_match(text) && src_ref.values_fit_kinds(pattern, text)
+        };
+        // A statement that starts with a placeholder, like `"%s: ready"`, also matches all of a
+        // message with a prefix, but the match only takes that when the statement explains
+        // enough of the message.
+        if fits(body) && explains_enough(Some(&src_ref), body) {
+            return Some(body);
+        }
+        let trimmed = body.trim();
+        let after_learned = {
+            let learned = self
+                .learned_prefixes
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            learned.get(&id).into_iter().flatten().find_map(|lp| {
+                message_source::learned_prefix_starts(trimmed, &lp.separator)
+                    .map(|start| &trimmed[start..])
+                    .find(|rest| {
+                        match_stats::record_pattern_check();
+                        pattern.is_match(rest)
+                    })
+            })
+        };
+        if after_learned.is_some() {
+            return after_learned;
+        }
+        let read = message_source::best_log_source([src_ref], body, true).and_then(|source| {
+            let from = source.prefix.as_deref().map_or(0, str::len);
+            let rest = trimmed.get(from..)?;
+            let pos = rest.find(&source.text)?;
+            Some(&rest[pos..pos + source.text.len()])
+        });
+        read.or_else(|| {
+            match_stats::record_pattern_check();
+            pattern.is_match(body).then_some(body)
+        })
+        .or_else(|| {
+            message_source::prefix_starts(trimmed)
+                .map(|start| &trimmed[start..])
+                .find(|rest| fits(rest))
+        })
+        .or_else(|| {
+            trimmed
+                .match_indices('\n')
+                .map(|(end, _)| &trimmed[..end])
+                .find(|lines| fits(lines))
         })
     }
 
@@ -1859,6 +2007,164 @@ impl Default for LogMatchOptions {
     }
 }
 
+/// Identifies a statement in a [`LogMatcher`], so it can be looked up again with
+/// [`LogMatcher::statement()`] without matching a message to it again.  It is written out with
+/// `to_string()` and read back with `parse()`, so it can be kept anywhere, like as the schema of
+/// the statement's messages.  An ID names the same statement for as long as the statement's file
+/// is unchanged, through scans of the source and in other processes that load the cache, and no
+/// statement once the file changes or the cache is built again.
+///
+/// A resolved or derived statement, whose message comes from other files too, like a Java
+/// constant, or a call through a wrapper, is named by its content (see [`content_key()`]), so
+/// it keeps its ID when other files change as long as its match and extraction data stay the same.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StatementId {
+    /// The [`SourceHierTree::epoch()`] that the file's ID was given out in.
+    epoch: u64,
+    file: SourceFileID,
+    kind: StatementKind,
+    /// For a [`StatementKind::Literal`] statement, its index in the file's statements with a
+    /// string-literal message; else, its [`content_key()`].
+    slot: u64,
+}
+
+/// Which of a file's lists of statements a [`StatementId`] is for.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum StatementKind {
+    /// A statement with a string-literal message.
+    Literal,
+    /// A statement whose message is a constant, or a concatenation with constants in it.
+    Resolved,
+    /// A statement derived for a call through a wrapper, or for continued lines.
+    Derived,
+}
+
+impl StatementKind {
+    fn as_char(self) -> char {
+        match self {
+            Self::Literal => 'l',
+            Self::Resolved => 'r',
+            Self::Derived => 'd',
+        }
+    }
+
+    fn from_char(ch: char) -> Option<Self> {
+        match ch {
+            'l' => Some(Self::Literal),
+            'r' => Some(Self::Resolved),
+            'd' => Some(Self::Derived),
+            _ => None,
+        }
+    }
+}
+
+/// Names a resolved or derived statement by its call site, effective message pattern, and
+/// argument bindings. A wrapper can produce several patterns from the same source text.
+fn content_key(stmt: &Statement) -> u64 {
+    let identity = (
+        stmt.line_no,
+        stmt.end_line_no,
+        stmt.column,
+        &stmt.text,
+        &stmt.segments,
+        &stmt.choices,
+        &stmt.kinds,
+        (&stmt.args, &stmt.arg_kinds, &stmt.vars, &stmt.var_kinds),
+        stmt.level,
+        stmt.category,
+    );
+    let bytes = bincode::serde::encode_to_vec(identity, bincode::config::standard())
+        .expect("statement identity can be encoded");
+    let digest = Sha256::digest(bytes);
+    u64::from_le_bytes(digest[..8].try_into().unwrap())
+}
+
+/// `<epoch>.<file>.<kind><slot>`, the numbers in hex, like `9f3c0a6b2e417d58.2a.l3`.
+impl std::fmt::Display for StatementId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:016x}.{:x}.{}{:x}",
+            self.epoch,
+            self.file.to_raw(),
+            self.kind.as_char(),
+            self.slot
+        )
+    }
+}
+
+/// Text that is not a [`StatementId`] as `to_string()` writes it.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("not a statement ID: {0:?}")]
+pub struct ParseStatementIdError(String);
+
+impl std::str::FromStr for StatementId {
+    type Err = ParseStatementIdError;
+
+    /// An ID that was written out by `to_string()`.  One that was made up names no statement,
+    /// unless it is the same as a real one.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let parse = || {
+            let mut parts = text.split('.');
+            let epoch = u64::from_str_radix(parts.next()?, 16).ok()?;
+            let file = u32::from_str_radix(parts.next()?, 16).ok()?;
+            let rest = parts.next()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            let mut chars = rest.chars();
+            let kind = StatementKind::from_char(chars.next()?)?;
+            let slot = u64::from_str_radix(chars.as_str(), 16).ok()?;
+            Some(Self {
+                epoch,
+                file: SourceFileID::from_raw(file),
+                kind,
+                slot,
+            })
+        };
+        parse().ok_or_else(|| ParseStatementIdError(text.to_string()))
+    }
+}
+
+/// The statement that a log message was matched to by [`LogMatcher::match_statement()`].  Only
+/// the [`StatementId`] needs to be kept to get the values of the statement's variables later,
+/// with [`LogMatcher::extract_variables()`], without matching the message again.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StatementMatch {
+    pub id: StatementId,
+    /// See [`LogMapping::explains_message()`].
+    pub explains_message: bool,
+    /// The offsets in the body of the text that the statement produced, which is all of the
+    /// body unless the statement only produced some of it, like after a prefix, or the start
+    /// of a chain of messages, like `"outer: inner"`.
+    text: (u32, u32),
+    /// The offsets of the text at the start of the message that no statement produced, like
+    /// the device name that the Linux kernel's `dev_info()` adds.
+    prefix: Option<(u32, u32)>,
+}
+
+impl StatementMatch {
+    /// The text at the start of `body`, the one that was matched, that no statement produced.
+    pub fn prefix<'a>(&self, body: &'a str) -> Option<&'a str> {
+        let (start, end) = self.prefix?;
+        body.get(start as usize..end as usize)
+    }
+
+    fn text<'a>(&self, body: &'a str) -> Option<&'a str> {
+        body.get(self.text.0 as usize..self.text.1 as usize)
+    }
+}
+
+/// The offsets of `part`, which is a slice of `body`, in it.
+fn offsets_in(body: &str, part: &str) -> Option<(u32, u32)> {
+    let start = (part.as_ptr() as usize).checked_sub(body.as_ptr() as usize)?;
+    let end = start + part.len();
+    if end > body.len() {
+        return None;
+    }
+    Some((u32::try_from(start).ok()?, u32::try_from(end).ok()?))
+}
+
 fn to_cached_name(path: &Path) -> String {
     format!(
         "cache.{:x}",
@@ -2040,6 +2346,9 @@ impl LogMatcher {
         }
         decoded_root.resolve_message_refs();
         decoded_root.prune_log_calls();
+        for sif in decoded_root.files_with_statements.values_mut() {
+            sif.rekey();
+        }
         decoded_root.rebuild_prefilter();
         Ok(decoded_root)
     }
@@ -2354,7 +2663,10 @@ impl LogMatcher {
                 match result {
                     Ok(sif) => {
                         retval.new += 1;
-                        if let Some(sif) = sif {
+                        if let Some(mut sif) = sif {
+                            // The file's ID was given out by this tree as it is now, since a
+                            // file with statements from earlier is kept with its old ID.
+                            sif.epoch = coll.tree.epoch();
                             sif.to_lookup_pair().into_iter().for_each(|(name, sid)| {
                                 coll.file_name_to_sources.entry(name).or_default().push(sid);
                             });
@@ -2493,6 +2805,7 @@ impl LogMatcher {
                     joined_count += joined.len();
                     sif.derived_statements.extend(joined);
                 }
+                sif.rekey();
             }
         }
         self.roots
@@ -2501,38 +2814,137 @@ impl LogMatcher {
         (count, joined_count)
     }
 
-    /// Attempt to match the given log message.  If the message has a file name and line number,
-    /// the statements in a root that matched earlier messages with the same ones are tried
-    /// before the rest of that root.  The best match from each root is found and then the best
-    /// of those is chosen the same way as within a root, so a generic statement in one root,
-    /// like `"%s\n"`, does not hide a better one in another, and the result does not depend on
-    /// the order of the roots.
-    ///
-    /// Without [`LogMatchOptions::fallback`], a message that matches nothing is remembered by its
-    /// file name and line number, and the next messages with the same ones are not looked for,
-    /// so the time spent on a log with a lot of messages from code that is not in the roots, or
-    /// that log2src does not understand, is not spent over and over.  Like the cache of the
-    /// statements that matched, this depends on the order of the messages: a message that would
-    /// match is not found if one with the same file and line that did not match came first.
+    /// Attempt to match the given log message, and get the values of the statement's variables
+    /// in it, when [`LogMatchOptions::extract_variables`] asks for them.  This is
+    /// [`Self::match_statement()`], [`Self::statement()`] and [`Self::extract_variables()`] in
+    /// one: use those to only get the values of the messages that need them, like the ones on
+    /// the screen, without matching the messages again.
     pub fn match_log_statement<'a, 's>(
         &'s self,
         log_ref: &LogRef<'a>,
         options: &LogMatchOptions,
     ) -> Option<LogMapping<'a, 's>> {
+        let found = self.match_statement(log_ref, options.fallback)?;
+        let body = log_ref.body();
+        let src_ref = self.statement(found.id)?;
+        // The text that the statement produced is known here, so it is not looked for again.
+        let variables = if options.extract_variables {
+            match_stats::timed(Step::Variables, || {
+                Some(extract_variables_from(found.text(body)?, src_ref.stmt))
+            })?
+        } else {
+            Vec::new()
+        };
+        Some(LogMapping {
+            log_ref: *log_ref,
+            src_ref: Some(src_ref),
+            prefix: found.prefix(body),
+            variables,
+        })
+    }
+
+    /// Find the statement that produced the given log message, without getting the values of
+    /// its variables, see [`StatementMatch`].  If the message has a file name and line number,
+    /// the statements in a root that matched earlier messages with the same ones are tried
+    /// before the rest of that root.  The best match from each root is found and then the best
+    /// of those is chosen the same way as within a root, so a generic statement in one root,
+    /// like `"%s\n"`, does not hide a better one in another, and the result does not depend on
+    /// the order of the roots.  See [`LogMatchOptions::fallback`] for `fallback`.
+    ///
+    /// Without `fallback`, a message that matches nothing is remembered by its file name and
+    /// line number, and the next messages with the same ones are not looked for, so the time
+    /// spent on a log with a lot of messages from code that is not in the roots, or that
+    /// log2src does not understand, is not spent over and over.  Like the cache of the
+    /// statements that matched, this depends on the order of the messages: a message that would
+    /// match is not found if one with the same file and line that did not match came first.
+    pub fn match_statement(&self, log_ref: &LogRef, fallback: bool) -> Option<StatementMatch> {
         let start = std::time::Instant::now();
-        if !options.fallback && self.known_unmatched(log_ref) {
+        if !fallback && self.known_unmatched(log_ref) {
             match_stats::record_line_cache_negative_hit();
             match_stats::record_message(start, Outcome::Unmatched, log_ref.body());
             return None;
         }
-        let (mapping, outcome) = self.match_log_statement_inner(log_ref, options);
-        if !options.fallback && matches!(outcome, Outcome::Unmatched) {
+        let (found, outcome) = self.match_statement_inner(log_ref, fallback);
+        if !fallback && matches!(outcome, Outcome::Unmatched) {
             self.roots
                 .values()
                 .for_each(|coll| coll.remember_unmatched(log_ref));
         }
         match_stats::record_message(start, outcome, log_ref.body());
-        mapping
+        found
+    }
+
+    /// The statement with the given ID, from [`Self::match_statement()`], or `None` if the ID
+    /// names no statement any more, see [`StatementId`].
+    pub fn statement(&self, id: StatementId) -> Option<StatementRef<'_>> {
+        self.locate(id).map(|(_, src_ref, _)| src_ref)
+    }
+
+    /// Get the values of the variables of a statement in a log message's body, where the
+    /// statement is the one that [`Self::match_statement()`] found for the message, so only its
+    /// ID has to be kept, not anything about the message.  `None` if the statement is not
+    /// found, see [`Self::statement()`], or it did not produce any of the body.
+    ///
+    /// The statement might only have produced part of the body, like after a prefix, so that
+    /// part is looked for again, but only with this statement, which is much less work than
+    /// matching the message: the statement is tried on all of the body, then after the prefixes
+    /// learned for it, and then the body is read with only it, the way the match did when the
+    /// message had a prefix or was a chain, like `"outer: inner"`.
+    pub fn extract_variables(&self, id: StatementId, body: &str) -> Option<Vec<VariablePair>> {
+        let (tree, src_ref, index) = self.locate(id)?;
+        match_stats::timed(Step::Variables, || {
+            let text = tree.statement_text(src_ref, (id.file, index), body)?;
+            Some(extract_variables_from(text, src_ref.stmt))
+        })
+    }
+
+    /// The statement with the given ID, the tree it is in, and its index in its file's
+    /// `matchable_statements()`.  The roots number their files separately, so the file is
+    /// looked for in each, with the ID's epoch, which only one has.
+    fn locate(&self, id: StatementId) -> Option<(&SourceTree, StatementRef<'_>, usize)> {
+        self.roots.values().find_map(|tree| {
+            let sif = tree
+                .files_with_statements
+                .get(&id.file)
+                .filter(|sif| sif.epoch == id.epoch)?;
+            let index = sif.index_for(id.kind, id.slot)?;
+            Some((tree, sif.statement(index)?, index))
+        })
+    }
+
+    /// The ID of a statement from this matcher, like one from [`Self::find_source_file_statements()`],
+    /// see [`StatementId`].  `None` for one that is not matched to messages, like a bare
+    /// continuation.
+    pub fn statement_id(&self, src_ref: StatementRef) -> Option<StatementId> {
+        let sif = src_ref.file;
+        let (kind, slot) = sif.key_at(sif.index_of(src_ref.stmt)?)?;
+        Some(StatementId {
+            epoch: sif.epoch,
+            file: sif.id,
+            kind,
+            slot,
+        })
+    }
+
+    /// The match for a statement that produced `text`, and the `prefix` in front of it, which
+    /// are slices of `body`.
+    fn to_statement_match(
+        &self,
+        src_ref: StatementRef,
+        body: &str,
+        text: &str,
+        prefix: Option<&str>,
+        explains_message: bool,
+    ) -> Option<StatementMatch> {
+        Some(StatementMatch {
+            id: self.statement_id(src_ref)?,
+            explains_message,
+            text: offsets_in(body, text)?,
+            prefix: match prefix {
+                Some(prefix) => Some(offsets_in(body, prefix)?),
+                None => None,
+            },
+        })
     }
 
     /// Check if an earlier message with the same file name and line number as this one matched
@@ -2550,11 +2962,11 @@ impl LogMatcher {
         remembered
     }
 
-    fn match_log_statement_inner<'a, 's>(
-        &'s self,
-        log_ref: &LogRef<'a>,
-        options: &LogMatchOptions,
-    ) -> (Option<LogMapping<'a, 's>>, Outcome) {
+    fn match_statement_inner(
+        &self,
+        log_ref: &LogRef,
+        fallback: bool,
+    ) -> (Option<StatementMatch>, Outcome) {
         let lineno = log_ref.details.as_ref().and_then(|details| details.lineno);
         let level = log_ref.level();
         let body = log_ref.body();
@@ -2563,12 +2975,10 @@ impl LogMatcher {
             .values()
             .filter_map(|coll| {
                 match_stats::timed(Step::LineCache, || {
-                    coll.find_cached_match(log_ref, options.fallback)
+                    coll.find_cached_match(log_ref, fallback)
                 })
                 .or_else(|| {
-                    match_stats::timed(Step::Prefilter, || {
-                        coll.find_best_match(log_ref, options.fallback)
-                    })
+                    match_stats::timed(Step::Prefilter, || coll.find_best_match(log_ref, fallback))
                 })
             })
             .sorted_by(|lhs, rhs| compare_candidates(&lhs.0, &rhs.0, lineno, level));
@@ -2580,56 +2990,71 @@ impl LogMatcher {
             |(_, without_empty_values)| Some(*without_empty_values),
         )
         .map(|((src_ref, _), _)| src_ref);
-        if !explains_enough(best.as_ref(), body) {
+        let best_explains = explains_enough(best.as_ref(), body);
+        if !best_explains {
+            let trimmed = body.trim();
             // A prefix that was found in front of an earlier message from the statement.
             let learned = match_stats::timed(Step::Learned, || {
                 self.roots
                     .values()
-                    .filter_map(|coll| coll.learned_match(log_ref, options.fallback))
+                    .filter_map(|coll| coll.learned_match(log_ref, fallback))
                     .min_by(|lhs, rhs| compare_candidates(&lhs.0, &rhs.0, lineno, level))
             });
             // The same test as for the slow way's reading below.
             if let Some((src_ref, start, score)) = learned {
                 if best.as_ref().is_none_or(|best| score > best.quality) {
-                    let body = body.trim();
-                    let mut mapping =
-                        self.to_log_mapping(log_ref, src_ref, &body[start..], options);
-                    mapping.prefix = message_source::prefix_end(body, start)
-                        .and_then(|end| trim_prefix(&body[..end]));
-                    return (Some(mapping), Outcome::Learned);
+                    let prefix = message_source::prefix_end(trimmed, start)
+                        .and_then(|end| trim_prefix(&trimmed[..end]));
+                    let explains = explains_after_prefix(&src_ref, body, prefix);
+                    let found =
+                        self.to_statement_match(src_ref, body, &trimmed[start..], prefix, explains);
+                    if found.is_some() {
+                        return (found, Outcome::Learned);
+                    }
                 }
             }
             let explained = match_stats::timed(Step::Explain, || {
-                self.explain_log_body(log_ref, options.fallback, best.as_ref())
+                self.explain_log_body(log_ref, fallback, best.as_ref())
             });
             if let Some((source, learnable)) = explained {
                 if best.as_ref().is_none_or(|best| source.score > best.quality) {
                     if let (Some(learnable), Some(prefix), Some(start)) =
-                        (learnable, source.prefix.as_deref(), source.start)
+                        (&learnable, source.prefix.as_deref(), source.start)
                     {
-                        if let Some(separator) = body.trim().get(prefix.len()..start) {
+                        if let Some(separator) = trimmed.get(prefix.len()..start) {
                             learnable.tree.learn_prefix(learnable.id, separator);
                         }
                     }
-                    let mut mapping =
-                        self.to_log_mapping(log_ref, source.stmt, &source.text, options);
-                    mapping.prefix = source.prefix.as_deref().and_then(|prefix| {
+                    let prefix = source.prefix.as_deref().and_then(|prefix| {
                         let body = body.trim_start();
                         trim_prefix(body.get(..prefix.len()).filter(|start| *start == prefix)?)
                     });
-                    return (Some(mapping), Outcome::Explained);
+                    // The statement's text is the first piece of the message after the prefix.
+                    let from = source.prefix.as_deref().map_or(0, str::len);
+                    let text = trimmed.get(from..).and_then(|rest| {
+                        rest.find(&source.text)
+                            .map(|pos| &rest[pos..pos + source.text.len()])
+                    });
+                    debug_assert!(text.is_some(), "{:?} not in {trimmed:?}", source.text);
+                    if let Some(text) = text {
+                        let explains = explains_after_prefix(&source.stmt, body, prefix);
+                        let found =
+                            self.to_statement_match(source.stmt, body, text, prefix, explains);
+                        if found.is_some() {
+                            return (found, Outcome::Explained);
+                        }
+                    }
                 }
             }
         }
-        let outcome = if best.is_some() {
+        let found = best
+            .and_then(|src_ref| self.to_statement_match(src_ref, body, body, None, best_explains));
+        let outcome = if found.is_some() {
             Outcome::Direct
         } else {
             Outcome::Unmatched
         };
-        (
-            best.map(|src_ref| self.to_log_mapping(log_ref, src_ref, body, options)),
-            outcome,
-        )
+        (found, outcome)
     }
 
     /// Find the statement that produced the most of a log message when none matches enough of
@@ -2747,31 +3172,6 @@ impl LogMatcher {
             clear(&mut sources);
         }
         sources
-    }
-
-    /// Map the log message to the statement, whose values are extracted from `text`, which is
-    /// the part of the message's body that the statement produced.  The text in front of it
-    /// that no statement produced is filled in by the caller.
-    fn to_log_mapping<'a, 's>(
-        &self,
-        log_ref: &LogRef<'a>,
-        src_ref: StatementRef<'s>,
-        text: &str,
-        options: &LogMatchOptions,
-    ) -> LogMapping<'a, 's> {
-        let variables = if options.extract_variables {
-            match_stats::timed(Step::Variables, || {
-                extract_variables_from(text, src_ref.stmt)
-            })
-        } else {
-            Vec::new()
-        };
-        LogMapping {
-            log_ref: *log_ref,
-            src_ref: Some(src_ref),
-            prefix: None,
-            variables,
-        }
     }
 }
 
@@ -3457,13 +3857,18 @@ impl LogMapping<'_, '_> {
     /// messages, so the things that are known about it, like its level, are not good evidence
     /// for this message.  See [`MIN_EXPLAINED_PERCENT`].
     pub fn explains_message(&self) -> bool {
-        let body = self.log_ref.body();
-        let text = self
-            .prefix
-            .and_then(|prefix| body.trim_start().strip_prefix(prefix))
-            .unwrap_or(body);
-        explains_enough(self.src_ref.as_ref(), text)
+        self.src_ref
+            .as_ref()
+            .is_some_and(|src_ref| explains_after_prefix(src_ref, self.log_ref.body(), self.prefix))
     }
+}
+
+/// [`LogMapping::explains_message()`] for a statement that produced `body` after `prefix`.
+fn explains_after_prefix(src_ref: &StatementRef, body: &str, prefix: Option<&str>) -> bool {
+    let text = prefix
+        .and_then(|prefix| body.trim_start().strip_prefix(prefix))
+        .unwrap_or(body);
+    explains_enough(Some(src_ref), text)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize)]
@@ -3964,11 +4369,15 @@ pub fn extract_logging_guarded(sources: &[CodeSource], guard: &WorkGuard) -> Vec
                     path: code.filename.clone(),
                     language: code.info.language,
                     id: code.info.id,
+                    // Set when the file is added to its tree.
+                    epoch: 0,
                     arg_levels,
                     log_statements: matched,
                     bare_continuations,
                     resolved_statements: vec![],
                     derived_statements: vec![],
+                    resolved_keys: vec![],
+                    derived_keys: vec![],
                     macros,
                     constants: symbols.constants,
                     message_refs,
@@ -4977,6 +5386,261 @@ class Balancer {
         let _ = cached.discover_sources(&tracker);
         assert_eq!(cached.extract_log_statements(&tracker).changes(), 0);
         assert_eq!(balancer(&cached), balancer(&matcher));
+    }
+
+    /// The values from a statement's ID and the message's body are the same as from matching
+    /// the message with them, even with a prefix in front of the statement's text.
+    #[test]
+    fn test_statement_match_then_extract() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            temp_dir.path().join("hub.c"),
+            r#"
+#include <syslog.h>
+
+void hub_port_init(int port, const char *driver)
+{
+    syslog(LOG_INFO, "new high-speed USB device number %d using %s\n", port, driver);
+    syslog(LOG_INFO, "hub %d is ready\n", port);
+}
+"#,
+        )
+        .unwrap();
+        let matcher = matcher_for(temp_dir.path());
+        for (msg, prefix) in [
+            ("hub 3 is ready", None),
+            (
+                "usb 1-5: new high-speed USB device number 2 using xhci_hcd",
+                Some("usb 1-5"),
+            ),
+        ] {
+            let log_ref = LogRefBuilder::new().with_body(Some(msg)).build(msg);
+            let mapping = matcher
+                .match_log_statement(&log_ref, &LogMatchOptions::default())
+                .unwrap();
+            let found = matcher.match_statement(&log_ref, false).unwrap();
+            assert_eq!(found.prefix(msg), prefix, "{msg}");
+            assert_eq!(found.prefix(msg), mapping.prefix, "{msg}");
+            assert_eq!(found.explains_message, mapping.explains_message(), "{msg}");
+            let id: StatementId = found.id.to_string().parse().unwrap();
+            assert_eq!(id, found.id);
+            let src_ref = matcher.statement(id).unwrap();
+            assert!(std::ptr::eq(src_ref.stmt, mapping.src_ref.unwrap().stmt));
+            // Only the ID and the body are needed, which a caller keeps anyway.
+            let body = msg.to_string();
+            assert_eq!(
+                matcher.extract_variables(id, &body),
+                Some(mapping.variables),
+                "{msg}"
+            );
+            assert_eq!(matcher.extract_variables(id, "something else"), None);
+        }
+    }
+
+    /// The values of a statement whose message was matched with a traceback after it, which the
+    /// match read as other messages, are found from the ID too.
+    #[test]
+    fn test_statement_match_then_extract_traceback() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            temp_dir.path().join("log_example.py"),
+            r#"
+import logging
+
+def main():
+    logger = logging.getLogger("example")
+    logger.info(f"info message:\nprocessing started -- {name}")
+    logger.error("error message: failed to open resource")
+    try:
+        1 / 0
+    except Exception:
+        logger.exception("exception message: caught unexpected error")
+"#,
+        )
+        .unwrap();
+        let matcher = matcher_for(temp_dir.path());
+        let msg = "exception message: caught unexpected error\n\
+                   Traceback (most recent call last):\n  \
+                   File \"/path/to/log_example.py\", line 25, in main\n    \
+                   1 / 0\n    ~~^~~\n\
+                   ZeroDivisionError: division by zero";
+        let log_ref = LogRefBuilder::new().with_body(Some(msg)).build(msg);
+        let mapping = matcher
+            .match_log_statement(&log_ref, &LogMatchOptions::default())
+            .unwrap();
+        let found = matcher.match_statement(&log_ref, false).unwrap();
+        assert_eq!(
+            matcher.extract_variables(found.id, msg),
+            Some(mapping.variables)
+        );
+    }
+
+    /// An ID names the same statement through scans that change other files, and none once its
+    /// file changes, or in a matcher whose trees were built again.
+    #[test]
+    fn test_statement_id_across_scans() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("src");
+        write_message_tree(&root);
+        let other = temp_dir.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(
+            other.join("main.rs"),
+            "fn main() { info!(\"other root\"); }",
+        )
+        .unwrap();
+        let tracker = ProgressTracker::new();
+        let new_matcher = || {
+            let mut matcher = LogMatcher::new();
+            matcher.add_root(&root).unwrap();
+            matcher.add_root(&other).unwrap();
+            matcher.refresh(None, &tracker);
+            matcher
+        };
+        let mut matcher = new_matcher();
+        let ids: Vec<(StatementId, String, usize)> = matcher
+            .statements()
+            .map(|src_ref| {
+                let id = matcher.statement_id(src_ref).unwrap();
+                (id, src_ref.source_path().to_string(), src_ref.line_no)
+            })
+            .collect();
+        assert!(ids.len() > 1);
+        // Every statement, in every root, is found by its ID, also after writing it out.
+        for ((id, _, _), src_ref) in ids.iter().zip(matcher.statements()) {
+            assert_eq!(id.to_string().parse::<StatementId>(), Ok(*id));
+            assert!(std::ptr::eq(
+                matcher.statement(*id).unwrap().stmt,
+                src_ref.stmt
+            ));
+        }
+        let found = |matcher: &LogMatcher, id: &StatementId| {
+            matcher
+                .statement(*id)
+                .map(|src_ref| (src_ref.source_path().to_string(), src_ref.line_no))
+        };
+        // A new file changes the generation, but not the other files' statements.
+        let generation = matcher.generation();
+        fs::write(other.join("lib.rs"), "fn f() { info!(\"more\"); }").unwrap();
+        matcher.refresh(None, &tracker);
+        assert_ne!(matcher.generation(), generation);
+        for (id, path, line) in &ids {
+            assert_eq!(found(&matcher, id), Some((path.clone(), *line)));
+        }
+        // A changed file's statements are not found by their old IDs.
+        fs::write(
+            other.join("main.rs"),
+            "fn main() {\n    info!(\"moved\");\n}",
+        )
+        .unwrap();
+        matcher.refresh(None, &tracker);
+        for (id, path, line) in &ids {
+            // The source path is canonical, like /private/var/... for /var/... on macOS.
+            let changed = Path::new(path).ends_with("other/main.rs");
+            let expected = (!changed).then(|| (path.clone(), *line));
+            assert_eq!(found(&matcher, id), expected, "{path}");
+        }
+        // Trees built again give out the same file numbers, but in another epoch.
+        let rebuilt = new_matcher();
+        assert!(ids
+            .iter()
+            .all(|(id, _, _)| rebuilt.statement(*id).is_none()));
+        assert!("not an id".parse::<StatementId>().is_err());
+        assert!("1.2.x3".parse::<StatementId>().is_err());
+    }
+
+    /// A statement derived for a call through a wrapper keeps its ID when a wrapper in another
+    /// file adds statements in front of it.
+    #[test]
+    fn test_derived_statement_id_across_scans() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            temp_dir.path().join("show.c"),
+            r#"void show_string(int dev, const char *id, const char *value)
+{
+    syslog(LOG_INFO, "%s: %s\n", id, value);
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.path().join("hub.c"),
+            r#"static void announce(int dev, const char *product)
+{
+    show_other(dev, "Serial", product);
+    show_string(dev, "Product", product);
+}
+"#,
+        )
+        .unwrap();
+        let tracker = ProgressTracker::new();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(temp_dir.path()).unwrap();
+        matcher.refresh(None, &tracker);
+        let match_id = |matcher: &LogMatcher, msg: &str| {
+            let log_ref = LogRefBuilder::new().with_body(Some(msg)).build(msg);
+            matcher
+                .match_statement(&log_ref, false)
+                .map(|found| found.id)
+        };
+        let product = match_id(&matcher, "Product: USB2.0 HUB").unwrap();
+        assert_eq!(product.kind, StatementKind::Derived);
+        assert_eq!(match_id(&matcher, "Serial = 1234"), None);
+        fs::write(
+            temp_dir.path().join("other.c"),
+            r#"void show_other(int dev, const char *id, const char *value)
+{
+    syslog(LOG_INFO, "%s = %s\n", id, value);
+}
+"#,
+        )
+        .unwrap();
+        matcher.refresh(None, &tracker);
+        assert!(match_id(&matcher, "Serial = 1234").is_some());
+        assert_eq!(match_id(&matcher, "Product: USB2.0 HUB"), Some(product));
+        assert_eq!(matcher.statement(product).unwrap().line_no, 4);
+    }
+
+    #[test]
+    fn test_distinct_statement_ids_for_wrapper_outputs() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            temp_dir.path().join("wrapper.c"),
+            r#"#include <syslog.h>
+void wrap(const char *tag, const char *a, const char *b) {
+    syslog(LOG_INFO, "first %s: %s", tag, a);
+    syslog(LOG_INFO, "second %s: %s", tag, b);
+}
+void report(const char *first, const char *second) {
+    wrap("Product", first, second);
+}
+"#,
+        )
+        .unwrap();
+        let matcher = matcher_for(temp_dir.path());
+        let options = LogMatchOptions {
+            fallback: true,
+            extract_variables: true,
+        };
+        let check = |msg, line, expr| {
+            let log_ref = LogRefBuilder::new().with_body(Some(msg)).build(msg);
+            let found = matcher.match_statement(&log_ref, options.fallback).unwrap();
+            assert_eq!(found.id.kind, StatementKind::Derived);
+            let stmt = matcher.statement(found.id).unwrap();
+            assert_eq!(stmt.call_chain[0].line_number, line);
+            let mapping = matcher.match_log_statement(&log_ref, &options).unwrap();
+            assert_eq!(mapping.variables.len(), 1);
+            assert_eq!(mapping.variables[0].expr, expr);
+            assert_eq!(mapping.variables[0].value, "OK");
+            assert_eq!(
+                matcher.extract_variables(found.id, msg),
+                Some(mapping.variables)
+            );
+            found.id
+        };
+        let first = check("first Product: OK", 3, "first");
+        let second = check("second Product: OK", 4, "second");
+        assert_ne!(first, second);
     }
 
     /// A scan that finds nothing new leaves the generation alone, and a root that was already
