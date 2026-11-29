@@ -74,6 +74,7 @@ impl IgnoreChain {
 enum ShallowCheckResult {
     File {
         latest_modified_time: SystemTime,
+        size: u64,
     },
     Directory {
         latest_entries: BTreeMap<OsString, Result<fs::Metadata, io::Error>>,
@@ -149,6 +150,7 @@ pub enum SourceHierContent {
     File {
         info: SourceFileInfo,
         last_modified_time: SystemTime,
+        size: u64,
     },
     UnsupportedFile {
         id: SourceFileID,
@@ -218,6 +220,7 @@ impl SourceHierContent {
                             Ok(last_modified_time) => Self::File {
                                 info: SourceFileInfo::new(language),
                                 last_modified_time,
+                                size: meta.len(),
                             },
                             Err(err) => Self::Error {
                                 source: LogError::CannotAccessPath {
@@ -253,6 +256,7 @@ impl SourceHierContent {
                     match meta.modified() {
                         Ok(latest_modified_time) => ShallowCheckResult::File {
                             latest_modified_time,
+                            size: meta.len(),
                         },
                         Err(_) => ShallowCheckResult::Error,
                     }
@@ -273,7 +277,8 @@ impl SourceHierContent {
     ///
     /// # Cases
     /// ## Files
-    /// If a file exists and has the same modified time as the last sync, nothing is done.
+    /// If a file exists and has the same modified time and size as the last sync, nothing is
+    /// done.
     /// Otherwise, a new content value is created from the file system state and self is
     /// overwritten with that value.
     ///
@@ -295,13 +300,13 @@ impl SourceHierContent {
         *self = match self {
             SourceHierContent::File {
                 last_modified_time,
+                size,
                 info,
-                ..
             } => match latest_content {
                 ShallowCheckResult::File {
                     latest_modified_time,
-                    ..
-                } if *last_modified_time == latest_modified_time => {
+                    size: latest_size,
+                } if *last_modified_time == latest_modified_time && *size == latest_size => {
                     return false;
                 }
                 _ => {
@@ -423,6 +428,7 @@ impl SourceHierNode {
                                 content: SourceHierContent::File {
                                     info: SourceFileInfo::new(language),
                                     last_modified_time,
+                                    size: meta.len(),
                                 },
                             },
                             Err(err) => Self {
@@ -707,6 +713,155 @@ impl SourceHierTree {
     pub fn stats(&self) -> &SourceHierStats {
         &self.stats
     }
+
+    /// Build a tree from the files that [`Self::entries()`] listed, for loading a tree that was
+    /// saved.  The directories are made from the paths of the files, and [`Self::sync()`] finds
+    /// anything else, like the files that changed since.  The next ID given out is after the
+    /// highest ID of the entries.
+    pub fn from_entries(path: &Path, entries: impl IntoIterator<Item = TreeEntry>) -> Self {
+        let mut retval = Self::from(path);
+        let now = SystemTime::now();
+        for entry in entries {
+            retval.next_id = retval.next_id.max(entry.id.0.saturating_add(1));
+            let content = match entry.file {
+                Some(file) => SourceHierContent::File {
+                    info: SourceFileInfo {
+                        language: file.language,
+                        id: entry.id,
+                    },
+                    last_modified_time: file.last_modified_time,
+                    size: file.size,
+                },
+                None => SourceHierContent::UnsupportedFile { id: entry.id },
+            };
+            let node = SourceHierNode {
+                last_scan_time: entry.scanned.then_some(now),
+                content,
+            };
+            retval.insert(&entry.rel_path, node);
+        }
+        retval.stats = retval.compute_stats();
+        retval
+    }
+
+    /// Put a node at the given path relative to the root, making the directories above it.
+    fn insert(&mut self, rel_path: &Path, node: SourceHierNode) {
+        let mut names = rel_path
+            .components()
+            .filter_map(|comp| match comp {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .peekable();
+        let mut curr = &mut self.root_node;
+        if names.peek().is_none() {
+            // The root is the file.
+            *curr = node;
+            return;
+        }
+        while let Some(name) = names.next() {
+            if !matches!(curr.content, SourceHierContent::Directory { .. }) {
+                curr.content = SourceHierContent::Directory {
+                    entries: BTreeMap::new(),
+                };
+            }
+            let SourceHierContent::Directory { entries } = &mut curr.content else {
+                unreachable!();
+            };
+            if names.peek().is_none() {
+                entries.insert(name.to_os_string(), node);
+                return;
+            }
+            curr = entries
+                .entry(name.to_os_string())
+                .or_insert_with(|| SourceHierNode {
+                    last_scan_time: None,
+                    content: SourceHierContent::Directory {
+                        entries: BTreeMap::new(),
+                    },
+                });
+        }
+    }
+
+    /// The files in the tree, supported or not, ordered by their paths, for saving the tree.
+    pub fn entries(&self) -> Vec<TreeEntry> {
+        fn walk(rel_path: &Path, node: &SourceHierNode, accum: &mut Vec<TreeEntry>) {
+            match &node.content {
+                SourceHierContent::Directory { entries } => {
+                    for (name, child) in entries {
+                        walk(&rel_path.join(name), child, accum);
+                    }
+                }
+                _ => accum.extend(TreeEntry::from_node(rel_path, node)),
+            }
+        }
+        let mut retval = Vec::new();
+        walk(Path::new(""), &self.root_node, &mut retval);
+        retval
+    }
+
+    /// The file at the given path, relative to the root, if there is one.
+    pub fn entry(&self, rel_path: &Path) -> Option<TreeEntry> {
+        let mut node = &self.root_node;
+        for component in rel_path.components() {
+            let Component::Normal(name) = component else {
+                return None;
+            };
+            node = match &node.content {
+                SourceHierContent::Directory { entries } => entries.get(name)?,
+                _ => return None,
+            };
+        }
+        TreeEntry::from_node(rel_path, node)
+    }
+}
+
+/// The state of a file in a supported language, see [`TreeEntry`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeEntryFile {
+    pub language: SourceLanguage,
+    pub last_modified_time: SystemTime,
+    pub size: u64,
+}
+
+/// A file in a [`SourceHierTree`], as [`SourceHierTree::entries()`] lists it and
+/// [`SourceHierTree::from_entries()`] takes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeEntry {
+    /// The path relative to the root, which is empty when the root is the file.
+    pub rel_path: PathBuf,
+    pub id: SourceFileID,
+    /// The state of a file in a supported language, or `None` for any other file.
+    pub file: Option<TreeEntryFile>,
+    /// Whether the file was scanned, so it is not reported by [`SourceHierTree::scan()`] again.
+    pub scanned: bool,
+}
+
+impl TreeEntry {
+    fn from_node(rel_path: &Path, node: &SourceHierNode) -> Option<Self> {
+        let (id, file) = match &node.content {
+            SourceHierContent::File {
+                info,
+                last_modified_time,
+                size,
+            } => (
+                info.id,
+                Some(TreeEntryFile {
+                    language: info.language,
+                    last_modified_time: *last_modified_time,
+                    size: *size,
+                }),
+            ),
+            SourceHierContent::UnsupportedFile { id } => (*id, None),
+            _ => return None,
+        };
+        Some(Self {
+            rel_path: rel_path.to_path_buf(),
+            id,
+            file,
+            scanned: node.last_scan_time.is_some(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -812,6 +967,95 @@ mod test {
         tree.sync();
         let deleted_dir_events: Vec<ScanEvent> = tree.scan().map(redact_event).collect();
         assert_yaml_snapshot!(deleted_dir_events);
+    }
+
+    /// A tree rebuilt from its entries is the same tree: it lists the same entries, gives out
+    /// the next ID after the highest one and finds nothing new when it is synced again.
+    #[test]
+    fn test_entries_round_trip() {
+        let temp_dir = tempdir().unwrap();
+        let root = temp_dir.path();
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(root.join("src/sub/lib.c"), "int x;").unwrap();
+        fs::write(root.join("README.md"), "readme").unwrap();
+        fs::write(root.join("new.java"), "class New {}").unwrap();
+        let mut tree = SourceHierTree::from(root);
+        tree.sync();
+        let scanned: Vec<ScanEvent> = tree.scan().collect();
+        assert_eq!(scanned.len(), 4);
+        let entries = tree.entries();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.rel_path.clone(), entry.file.is_some(), entry.scanned))
+                .collect::<Vec<_>>(),
+            vec![
+                (PathBuf::from("README.md"), false, true),
+                (PathBuf::from("new.java"), true, true),
+                (PathBuf::from("src/main.rs"), true, true),
+                (PathBuf::from("src/sub/lib.c"), true, true),
+            ]
+        );
+        assert_eq!(
+            tree.entry(Path::new("src/sub/lib.c")).as_ref(),
+            entries.last()
+        );
+        assert!(tree.entry(Path::new("src/sub")).is_none());
+
+        let mut rebuilt = SourceHierTree::from_entries(root, entries.clone());
+        assert_eq!(rebuilt.entries(), entries);
+        assert_eq!(rebuilt.next_id, tree.next_id);
+        assert_eq!(rebuilt.stats().files, 3);
+        rebuilt.sync();
+        assert_eq!(rebuilt.scan().count(), 0);
+        assert_eq!(rebuilt.entries(), entries);
+
+        // An entry that was not scanned is reported again.
+        let mut unscanned = entries.clone();
+        unscanned[1].scanned = false;
+        let mut rebuilt = SourceHierTree::from_entries(root, unscanned);
+        rebuilt.sync();
+        let events: Vec<ScanEvent> = rebuilt.scan().collect();
+        assert!(matches!(&events[..], [ScanEvent::NewFile(path, info)]
+                if path == &root.join("new.java") && info.id == entries[1].id));
+
+        // A root that is a file is its own entry.
+        let file_root = root.join("new.java");
+        let mut file_tree = SourceHierTree::from(&file_root);
+        file_tree.sync();
+        let file_entries = file_tree.entries();
+        assert_eq!(file_entries.len(), 1);
+        assert_eq!(file_entries[0].rel_path, PathBuf::new());
+        let mut rebuilt = SourceHierTree::from_entries(&file_root, file_entries.clone());
+        assert_eq!(rebuilt.entries(), file_entries);
+        rebuilt.sync();
+        assert_eq!(rebuilt.scan().count(), 1);
+    }
+
+    /// A file whose size changed is synced again, even if its modified time is the same.
+    #[test]
+    fn test_size_change_with_same_mtime() {
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().join("a.c");
+        fs::write(&path, "int x;").unwrap();
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut tree = SourceHierTree::from(temp_dir.path());
+        tree.sync();
+        assert_eq!(tree.scan().count(), 1);
+        fs::write(&path, "int x, y;").unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        tree.sync();
+        let events: Vec<ScanEvent> = tree.scan().collect();
+        assert!(matches!(
+            &events[..],
+            [ScanEvent::DeletedFile(..), ScanEvent::NewFile(..)]
+        ));
     }
 
     #[test]

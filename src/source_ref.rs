@@ -661,6 +661,9 @@ pub struct Statement {
     pub block_id: u32,
     pub text: String,
     pub level: LogLevel,
+    /// The level this statement was extracted with, before `prune_log_calls()` changed it, so
+    /// that each pruning starts from it.  Set by the first pruning.
+    pub(crate) extracted_level: Option<LogLevel>,
     pub category: MessageCategory,
     /// The category is from where the message is used, like the text of a builder that is
     /// passed to `user_message::error()`, not from `call_name`, so it is not classified again
@@ -840,6 +843,7 @@ impl Statement {
                 text,
                 level,
                 category: MessageCategory::Log,
+                extracted_level: None,
                 category_from_use: result_category.is_some(),
                 call_name,
                 quality,
@@ -908,6 +912,7 @@ impl Statement {
             text: message_ref.text.clone(),
             level: message_ref.level,
             category: MessageCategory::Log,
+            extracted_level: None,
             category_from_use: false,
             call_name: message_ref.call_name.clone(),
             quality,
@@ -985,6 +990,7 @@ impl Statement {
             text: self.text.clone(),
             level: self.level,
             category: self.category,
+            extracted_level: None,
             category_from_use: self.category_from_use,
             call_name: self.call_name.clone(),
             quality: self.quality,

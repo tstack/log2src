@@ -160,7 +160,7 @@ pub enum CacheEntrySchema {
 /// The revision value is a simple way to invalidate the cache entries by changing the number.
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Revision {
-    #[serde(rename = "70")]
+    #[serde(rename = "71")]
     Current,
 }
 
@@ -628,8 +628,8 @@ pub struct LogCall {
 /// to `MessageCategory::Other`.
 ///
 /// The statements are paired with whether their level came from an argument.  Pruning can be
-/// done again, like after a file changes, since a statement whose call name has a level is
-/// only `Unknown` if it was pruned before, so its level is restored first.  The calls that are
+/// done again, like after a file changes, since each statement starts again from the level it
+/// was extracted with.  So, what is cached for a file only depends on the file.  The calls that are
 /// known not to be logging, see [`MessageCategory::from_call`], are skipped.
 #[cfg(test)]
 fn prune_log_calls(
@@ -764,6 +764,11 @@ fn prune_log_calls_with(
     let mut name_levels: HashMap<String, Option<LogLevel>> = HashMap::new();
     let mut log_calls: BTreeMap<String, LogCall> = BTreeMap::new();
     for (stmt, language, from_arg) in stmts.iter_mut() {
+        if !*from_arg {
+            // Start from the extracted level, since one from an earlier pruning might have come
+            // from a macro in another file that has changed since.
+            stmt.level = *stmt.extracted_level.get_or_insert(stmt.level);
+        }
         let Some(call_name) = stmt.call_name.as_deref() else {
             continue;
         };
@@ -5909,6 +5914,43 @@ void report(const char *first, const char *second) {
             match_c_message(&matcher, "[    0.160216] VFS: Disk quotas dquot_6.6.0"),
             Some((3, version, Some("[    0.160216]".to_string())))
         );
+    }
+
+    /// A level that came from a macro in another file follows the macro when it changes, since
+    /// pruning starts again from the level that was extracted.
+    #[test]
+    fn test_macro_level_follows_changed_macro() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let header = temp_dir.path().join("print.h");
+        fs::write(
+            &header,
+            "#define DRV_MSG(fmt, ...) printk(KERN_ALERT fmt, ##__VA_ARGS__)\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.path().join("drv.c"),
+            "void f(int x)\n{\n    DRV_MSG(\"on fire %d\\n\", x);\n}\n",
+        )
+        .unwrap();
+        let tracker = ProgressTracker::new();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(temp_dir.path()).unwrap();
+        let level = |matcher: &LogMatcher| {
+            matcher
+                .statements()
+                .find(|stmt| stmt.text.contains("on fire"))
+                .map(|stmt| stmt.level)
+        };
+        assert!(matcher.refresh(None, &tracker).extract.errors.is_empty());
+        assert_eq!(level(&matcher), Some(LogLevel::Fatal));
+
+        fs::write(
+            &header,
+            "#define DRV_MSG(fmt, ...) printk(KERN_WARNING fmt, ##__VA_ARGS__)\n",
+        )
+        .unwrap();
+        assert!(matcher.refresh(None, &tracker).changes() > 0);
+        assert_eq!(level(&matcher), Some(LogLevel::Warn));
     }
 
     #[test]
