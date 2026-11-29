@@ -30,6 +30,27 @@ pub(crate) const SCHEMA_VERSION: i64 = 2;
 /// How long to wait for another process that is writing to the database.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How often a database has its old statements removed, see [`CacheWrite::collect_garbage()`].
+pub(crate) const GC_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long the statements of this revision that no file has used are kept, so that the ones
+/// from a branch that was switched away from are still there when it is switched back to.
+const EXTRACT_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How old the time statements were last used gets before it is updated for a file that still
+/// has them, so that they are not all written again each time garbage is collected.  It's less
+/// than [`EXTRACT_MAX_AGE`], so statements that a file had at the last collection are kept
+/// for at least the difference after no file has them.
+const USED_REFRESH_AGE: Duration = Duration::from_secs(15 * 24 * 60 * 60);
+
+/// How long the statements of another revision are kept after it last used them.  That
+/// revision's build, like the one in lnav, keeps them used while it runs, see
+/// [`CacheWrite::collect_garbage()`], so this is only for the ones of builds that are gone.
+const OTHER_REVISION_MAX_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+
+/// How long a database that no process has used is kept.
+pub(crate) const ENTRY_MAX_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY NOT NULL,
@@ -125,6 +146,26 @@ pub(crate) fn is_broken(err: &rusqlite::Error) -> bool {
             rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
         )
     })
+}
+
+/// Whether the error is from a database that is broken, which is removed and made again.
+pub(crate) fn is_corrupt(err: &LogError) -> bool {
+    let source = match err {
+        LogError::FailedToReadCache { source, .. } | LogError::FailedToWriteCache { source } => {
+            source
+        }
+        _ => return false,
+    };
+    source
+        .downcast_ref::<rusqlite::Error>()
+        .is_some_and(is_broken)
+}
+
+/// Whether the SQLite library can be used from more than one thread, like the threads of lnav
+/// and the one that refreshes the source trees.
+pub(crate) fn is_threadsafe() -> bool {
+    // SAFETY: `sqlite3_threadsafe()` only returns a compile-time setting.
+    unsafe { rusqlite::ffi::sqlite3_threadsafe() != 0 }
 }
 
 #[cfg(unix)]
@@ -358,6 +399,13 @@ impl CacheDb {
             .map_err(|err| read_error(&self.path, err))
     }
 
+    /// Give the space of the rows that were removed back to the file system.
+    pub(crate) fn incremental_vacuum(&self) -> Result<(), LogError> {
+        self.conn
+            .execute_batch("PRAGMA incremental_vacuum;")
+            .map_err(write_error)
+    }
+
     /// Start writing.  The write lock is taken right away, so another process that is saving
     /// the same root waits for this one instead of failing partway through.
     pub(crate) fn write(&mut self) -> Result<CacheWrite<'_>, LogError> {
@@ -438,6 +486,56 @@ impl CacheWrite<'_> {
             )
             .map(|_| ())
             .map_err(write_error)
+    }
+
+    fn meta_i64(&self, key: &str) -> Result<Option<i64>, LogError> {
+        self.tx
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(write_error)
+    }
+
+    /// Remove the statements that are not used anymore, if this revision has not done so for
+    /// [`GC_INTERVAL`]: the ones of this revision that no file has used for
+    /// [`EXTRACT_MAX_AGE`], and the ones of other revisions that were not used for
+    /// [`OTHER_REVISION_MAX_AGE`].  The statements of this revision that a file has are marked
+    /// as used first.  Each revision keeps the time it last did this, so a build of another
+    /// revision that saves first does not stop this one from marking its statements as used.
+    /// `now` is in seconds since the Unix epoch.  Returns whether it was done.
+    pub(crate) fn collect_garbage(&self, now: i64, revision: u32) -> Result<bool, LogError> {
+        let secs = |duration: Duration| duration.as_secs() as i64;
+        let last_gc_key = format!("last_gc:{revision}");
+        let due = self
+            .meta_i64(&last_gc_key)?
+            .is_none_or(|last_gc| now - last_gc >= secs(GC_INTERVAL));
+        if !due {
+            return Ok(false);
+        }
+        self.tx
+            .execute(
+                "UPDATE extracts SET used = ?1
+                  WHERE revision = ?2
+                    AND used < ?3
+                    AND key IN (SELECT key FROM files WHERE key IS NOT NULL)",
+                params![now, revision, now - secs(USED_REFRESH_AGE)],
+            )
+            .map_err(write_error)?;
+        self.tx
+            .execute(
+                "DELETE FROM extracts
+                  WHERE (revision = ?1 AND used < ?2)
+                     OR (revision != ?1 AND used < ?3)",
+                params![
+                    revision,
+                    now - secs(EXTRACT_MAX_AGE),
+                    now - secs(OTHER_REVISION_MAX_AGE)
+                ],
+            )
+            .map_err(write_error)?;
+        self.set_meta(&last_gc_key, now)?;
+        Ok(true)
     }
 
     pub(crate) fn commit(self) -> Result<(), LogError> {

@@ -127,6 +127,9 @@ pub enum LogError {
         path: PathBuf,
         source: Arc<dyn Error + Send + Sync>,
     },
+    #[error("the SQLite library is not thread-safe, so log statements are not cached")]
+    #[diagnostic(severity(warning))]
+    CacheNotThreadSafe,
 }
 
 /// Handle for the source tree cache
@@ -135,13 +138,70 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Try to get a handle on the cache in the user's default location.
+    /// Try to get a handle on the cache in the user's default location, for loading and saving
+    /// log statements.
     pub fn open() -> Result<Cache, LogError> {
+        let retval = Self::locate()?;
+        if !cache_db::is_threadsafe() {
+            return Err(LogError::CacheNotThreadSafe);
+        }
+        Ok(retval)
+    }
+
+    /// The cache in the user's default location, for managing its entries, like listing or
+    /// removing them, which is done from one thread, so it does not need a thread-safe SQLite
+    /// library like [`Self::open()`] does.
+    pub fn locate() -> Result<Cache, LogError> {
         // XXX we don't own log2src.org
         let project_dirs =
             ProjectDirs::from("org", "log2src", "log2src").ok_or(LogError::CannotFindCache {})?;
         let location = project_dirs.cache_dir().to_path_buf();
         Ok(Cache { location })
+    }
+
+    /// Remove the databases that no process has used for a while, along with the files of the
+    /// roots that were cached before there was a database for each one.  It's done once for
+    /// each location, the first time something is saved to it.
+    fn sweep_once(&self) {
+        static SWEPT: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+        let first = SWEPT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(self.location.clone());
+        if first {
+            self.sweep(SystemTime::now());
+        }
+    }
+
+    fn sweep(&self, now: SystemTime) {
+        let Ok(dir) = fs::read_dir(&self.location) else {
+            return;
+        };
+        for entry in dir.filter_map(Result::ok) {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+                continue;
+            };
+            let age = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .unwrap_or_default();
+            if name.ends_with(".db") {
+                if age > cache_db::ENTRY_MAX_AGE {
+                    let _ = cache_db::remove_db(&path);
+                }
+            } else if name.starts_with("cache.")
+                || (name.starts_with(".tmp")
+                    && name.ends_with(".tmp")
+                    && age > cache_db::GC_INTERVAL)
+            {
+                // A root's cache from before there was a database for each one, or one that
+                // was left behind when saving it was interrupted.
+                let _ = fs::remove_file(&path);
+            }
+        }
     }
 
     /// The path of the database that holds the log statements for the given source root.
@@ -931,6 +991,28 @@ impl SourceTree {
     /// Returns the number of files saved.
     fn save_to(&self, cache: &Cache, root_path: &Path) -> Result<u64, LogError> {
         let mut unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+        let db_path = cache.location.join(to_cached_name(root_path));
+        let retval = match self.save_changes(&db_path, root_path, &mut unsaved) {
+            Err(err) if cache_db::is_corrupt(&err) => {
+                // It's a cache, so start over with a new database, which gets all of the tree.
+                cache_db::remove_db(&db_path).map_err(cache_db::write_error)?;
+                unsaved.all = true;
+                self.save_changes(&db_path, root_path, &mut unsaved)
+            }
+            retval => retval,
+        }?;
+        // The file the root was cached in before.
+        let _ = fs::remove_file(cache.location.join(to_legacy_cached_name(root_path)));
+        Ok(retval)
+    }
+
+    /// Save the changes in `unsaved` to the database at `db_path`, see [`Self::save_to()`].
+    fn save_changes(
+        &self,
+        db_path: &Path,
+        root_path: &Path,
+        unsaved: &mut UnsavedChanges,
+    ) -> Result<u64, LogError> {
         if unsaved.all && matches!(self.tree.root_node.content, SourceHierContent::Unknown {}) {
             // The tree was never synced, so it has nothing to save, and saving it would throw
             // out what another process saved.
@@ -999,7 +1081,7 @@ impl SourceTree {
             })
             .collect();
 
-        let mut db = CacheDb::create(&cache.location.join(to_cached_name(root_path)))?;
+        let mut db = CacheDb::create(db_path)?;
         let tx = db.write()?;
         if unsaved.all {
             tx.clear_files()?;
@@ -1017,14 +1099,17 @@ impl SourceTree {
             }
             retval += 1;
         }
+        let now = cache_db::now_secs();
+        let collect_garbage = tx.collect_garbage(now, CACHE_REVISION)?;
         tx.set_meta("root", cache_db::root_value(root_path))?;
-        tx.set_meta("last_sync", cache_db::now_secs())?;
+        tx.set_meta("last_sync", now)?;
         tx.commit()?;
         unsaved.all = false;
         unsaved.paths.clear();
         unsaved.extracted.clear();
-        // The file the root was cached in before.
-        let _ = fs::remove_file(cache.location.join(to_legacy_cached_name(root_path)));
+        if collect_garbage {
+            db.incremental_vacuum()?;
+        }
         Ok(retval)
     }
 
@@ -2721,6 +2806,12 @@ impl LogMatcher {
                     match loaded {
                         Ok(new_root) => {
                             found += 1;
+                            // The time it was modified is when it was last used, see
+                            // `Cache::sweep()`.
+                            let _ = File::options()
+                                .write(true)
+                                .open(cache.location.join(to_cached_name(&root_path)))
+                                .and_then(|file| file.set_modified(SystemTime::now()));
                             new_root
                         }
                         Err(err) => {
@@ -2762,6 +2853,7 @@ impl LogMatcher {
             "Saving log statements to: {}",
             cache.location.display()
         ));
+        cache.sweep_once();
         let work_guard = tracker.doing_work(self.roots.len() as u64, "root".to_string());
         let mut saved: u64 = 0;
         for (root_path, root) in &self.roots {
@@ -4827,7 +4919,6 @@ mod tests {
     use super::*;
     use insta::{assert_snapshot, assert_yaml_snapshot};
     use std::ptr;
-    use std::time::SystemTime;
 
     fn from_log_format_and_line<'a>(buffer: &'a str, log_format: LogFormat) -> LogRef<'a> {
         let captures = log_format.captures(buffer).unwrap();
@@ -6460,6 +6551,233 @@ void report(const char *first, const char *second) {
         // Only the file that was modified right before it was read.
         let summary = load();
         assert_eq!((summary.new, summary.unchanged), (0, 1));
+    }
+
+    /// Run SQL on the cache database of a root, for setting up a test.
+    fn cache_sql(cache: &Cache, root: &Path, sql: &str) {
+        rusqlite::Connection::open(cache.entry_path(root))
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    }
+
+    /// The keys, revisions and last used times of the statements in the cache database of a
+    /// root.
+    fn cached_extracts(cache: &Cache, root: &Path) -> Vec<(Vec<u8>, u32, i64)> {
+        let conn = rusqlite::Connection::open(cache.entry_path(root)).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT key, revision, used FROM extracts ORDER BY key, revision")
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Statements are removed once they have not been used for long enough: the ones of this
+    /// revision that no file has after a month, and the ones of other revisions after three
+    /// months.  The ones of this revision that a file has are marked as used when garbage is
+    /// collected, so they are kept for a while after no file has them, and each revision does
+    /// that on its own.
+    #[test]
+    fn test_cache_garbage_collection() {
+        const DAY: i64 = 24 * 60 * 60;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("src");
+        write_c_file(&root, "a.c", "alpha");
+        let cache = Cache {
+            location: temp_dir.path().join("cache"),
+        };
+        let tracker = ProgressTracker::new();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(&root).unwrap();
+        let refresh = |matcher: &mut LogMatcher| {
+            matcher.refresh(Some(&cache), &tracker);
+            matcher.cache_to(&cache, &tracker).unwrap();
+        };
+        let keys = |rows: &[(Vec<u8>, u32, i64)]| -> Vec<(Vec<u8>, u32)> {
+            rows.iter()
+                .map(|(key, revision, _)| (key.clone(), *revision))
+                .collect()
+        };
+        let used = |key: &[u8], revision: u32| -> Option<i64> {
+            cached_extracts(&cache, &root)
+                .into_iter()
+                .find(|row| row.0 == key && row.1 == revision)
+                .map(|row| row.2)
+        };
+        let sql = |sql: &str| cache_sql(&cache, &root, sql);
+        let hex = |key: &[u8]| -> String { key.iter().map(|b| format!("{b:02x}")).collect() };
+        let due = format!("UPDATE meta SET value = 0 WHERE key = 'last_gc:{CACHE_REVISION}';");
+        let now = cache_db::now_secs();
+
+        refresh(&mut matcher);
+        let alpha = cached_extracts(&cache, &root)[0].0.clone();
+        write_c_file(&root, "a.c", "bravo");
+        refresh(&mut matcher);
+        let both = cached_extracts(&cache, &root);
+        assert_eq!(both.len(), 2);
+        let bravo = both.iter().find(|row| row.0 != alpha).unwrap().0.clone();
+        // Another revision's copies of both, which a file has or had.
+        let other = CACHE_REVISION - 1;
+        sql(&format!(
+            "INSERT INTO extracts SELECT key, {other}, data, used FROM extracts;"
+        ));
+
+        // Statements that a file has are marked as used when they're getting old, and the
+        // ones that no file has are kept for a month.
+        sql(&format!("UPDATE extracts SET used = {};", now - 20 * DAY));
+        sql(&due);
+        write_c_file(&root, "b.c", "charlie");
+        refresh(&mut matcher);
+        assert!(used(&bravo, CACHE_REVISION).unwrap() >= now);
+        assert_eq!(used(&alpha, CACHE_REVISION), Some(now - 20 * DAY));
+        // Another revision's are not marked by this one.
+        assert_eq!(used(&bravo, other), Some(now - 20 * DAY));
+
+        // Statements that were used recently are not marked again.
+        sql(&format!(
+            "UPDATE extracts SET used = {} WHERE key = x'{}';",
+            now - 10 * DAY,
+            hex(&bravo)
+        ));
+        sql(&due);
+        write_c_file(&root, "c.c", "delta");
+        refresh(&mut matcher);
+        assert_eq!(used(&bravo, CACHE_REVISION), Some(now - 10 * DAY));
+
+        // After a month, this revision's statements that no file has are removed, but not
+        // another revision's.
+        sql(&format!(
+            "UPDATE extracts SET used = {} WHERE key = x'{}';",
+            now - 31 * DAY,
+            hex(&alpha)
+        ));
+        sql(&due);
+        write_c_file(&root, "d.c", "echo");
+        refresh(&mut matcher);
+        assert_eq!(used(&alpha, CACHE_REVISION), None);
+        assert_eq!(used(&alpha, other), Some(now - 31 * DAY));
+
+        // Another revision's are removed after three months, whether a file has them or not.
+        sql(&format!(
+            "UPDATE extracts SET used = {} WHERE revision = {other};",
+            now - 91 * DAY
+        ));
+        // It's only done once a day for each revision, even if another one is due.
+        sql(&format!(
+            "UPDATE meta SET value = 0 WHERE key = 'last_gc:{other}';"
+        ));
+        write_c_file(&root, "e.c", "foxtrot");
+        refresh(&mut matcher);
+        assert_eq!(used(&bravo, other), Some(now - 91 * DAY));
+        sql(&due);
+        write_c_file(&root, "f.c", "golf");
+        refresh(&mut matcher);
+        let kept = keys(&cached_extracts(&cache, &root));
+        assert!(kept.iter().all(|(_, revision)| *revision == CACHE_REVISION));
+        assert!(kept.contains(&(bravo.clone(), CACHE_REVISION)));
+    }
+
+    /// The databases that were not used for a while are removed, along with the files of the
+    /// caches from before, but not the ones in use.
+    #[test]
+    fn test_cache_sweep() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cache = Cache {
+            location: temp_dir.path().to_path_buf(),
+        };
+        let now = SystemTime::now();
+        let old = now - cache_db::ENTRY_MAX_AGE - Duration::from_secs(60);
+        for (name, mtime) in [
+            ("old.db", old),
+            ("old.db-wal", now),
+            ("new.db", now - Duration::from_secs(60)),
+            ("cache.0123abcd", now),
+            (".tmpAbCd.tmp", old),
+            (".tmpEfGh.tmp", now),
+            ("other", old),
+        ] {
+            let path = temp_dir.path().join(name);
+            fs::write(&path, "").unwrap();
+            set_mtime(&path, mtime);
+        }
+        cache.sweep(now);
+        let mut left: Vec<String> = fs::read_dir(temp_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".tmpEfGh.tmp", "new.db", "other"]);
+    }
+
+    /// Loading a database marks it as used, so it isn't swept away while it's still used.
+    #[test]
+    fn test_cache_load_marks_used() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("src");
+        write_c_file(&root, "a.c", "alpha");
+        let cache = Cache {
+            location: temp_dir.path().join("cache"),
+        };
+        let tracker = ProgressTracker::new();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(&root).unwrap();
+        matcher.refresh(Some(&cache), &tracker);
+        matcher.cache_to(&cache, &tracker).unwrap();
+        let db_path = cache.entry_path(&root);
+        let old = SystemTime::now() - Duration::from_secs(100 * 24 * 60 * 60);
+        set_mtime(&db_path, old);
+        let mut other = LogMatcher::new();
+        other.add_root(&root).unwrap();
+        assert!(other.load_from_cache(&cache, &tracker).is_empty());
+        let modified = fs::metadata(&db_path).unwrap().modified().unwrap();
+        assert!(modified > old + Duration::from_secs(60));
+    }
+
+    /// A database that broke while a process had the tree loaded is made again, with all of
+    /// the tree, the next time it's saved.
+    #[test]
+    fn test_cache_corrupt_database_is_replaced() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("src");
+        for index in 0..50 {
+            write_c_file(&root, &format!("f{index}.c"), &format!("message {index}"));
+        }
+        let cache = Cache {
+            location: temp_dir.path().join("cache"),
+        };
+        let tracker = ProgressTracker::new();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(&root).unwrap();
+        matcher.refresh(Some(&cache), &tracker);
+        matcher.cache_to(&cache, &tracker).unwrap();
+
+        let db_path = cache.entry_path(&root);
+        let mut contents = fs::read(&db_path).unwrap();
+        assert!(contents.len() > 3 * 4096);
+        for byte in &mut contents[4096..] {
+            *byte = 0x5a;
+        }
+        fs::write(&db_path, &contents).unwrap();
+        let mut broken = LogMatcher::new();
+        broken.add_root(&root).unwrap();
+        let errors = broken.load_from_cache(&cache, &tracker);
+        assert!(errors.iter().any(cache_db::is_corrupt), "{errors:?}");
+
+        write_c_file(&root, "new.c", "new message");
+        matcher.refresh(Some(&cache), &tracker);
+        matcher.cache_to(&cache, &tracker).unwrap();
+        let mut fixed = LogMatcher::new();
+        fixed.add_root(&root).unwrap();
+        let summary = fixed.refresh(Some(&cache), &tracker);
+        assert!(
+            summary.cache_errors.is_empty(),
+            "{:?}",
+            summary.cache_errors
+        );
+        assert_eq!(summary.changes(), 0);
+        assert_eq!(fixed.statements().count(), 51);
     }
 
     #[test]

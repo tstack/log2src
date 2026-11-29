@@ -22,7 +22,7 @@ use std::{env, fs, io, path::PathBuf};
 
 fn get_footer() -> String {
     let mut footer = String::new();
-    if let Ok(cache) = Cache::open() {
+    if let Ok(cache) = Cache::locate() {
         footer.push_str("Paths:\n");
         footer.push_str(
             format!(
@@ -799,7 +799,7 @@ fn list_cache_entries(cache: &Cache, sources: &[String]) -> miette::Result<()> {
 }
 
 fn run_cache(cli: &Cli, command: &CacheCommand) -> miette::Result<()> {
-    let cache = Cache::open()?;
+    let cache = Cache::locate()?;
     match command {
         CacheCommand::Path => {
             let _ = writeln!(stdout().lock(), "{}", cache.location.display());
