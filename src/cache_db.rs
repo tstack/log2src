@@ -242,8 +242,8 @@ pub(crate) struct CacheDb {
 }
 
 impl CacheDb {
-    /// Open the database at `path` to load it, if it exists.  One with another layout is an
-    /// old entry, which is left for [`Self::create()`] to replace.
+    /// Open the database at `path` to load it, if it exists and has its tables.  One with
+    /// another layout is an old entry, which is left for [`Self::create()`] to replace.
     pub(crate) fn open_existing(path: &Path) -> Result<Option<Self>, LogError> {
         Self::open_existing_with(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
     }
@@ -261,16 +261,17 @@ impl CacheDb {
             conn,
             path: path.to_owned(),
         };
-        if retval
+        match retval
             .schema_version()
             .map_err(|err| read_error(path, err))?
-            != SCHEMA_VERSION
         {
-            return Err(LogError::OldCacheEntry {
+            SCHEMA_VERSION => Ok(Some(retval)),
+            // No layout yet, which is also how it looks while another process is making it.
+            0 => Ok(None),
+            _ => Err(LogError::OldCacheEntry {
                 path: path.to_owned(),
-            });
+            }),
         }
-        Ok(Some(retval))
     }
 
     /// Open the database at `path` to save to it, making it if needed.  A database that has

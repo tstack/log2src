@@ -29,6 +29,7 @@ mod progress;
 mod source_hier;
 mod source_query;
 mod source_ref;
+mod statement_changes;
 mod value_kind;
 mod wrappers;
 
@@ -55,6 +56,7 @@ pub use progress::WorkInfo;
 use source_query::QueryResult;
 pub use source_query::SourceQuery;
 pub use source_ref::{LogLevel, MessageCategory, Quality, Statement};
+pub use statement_changes::{DetachedChanges, PreviousMatch, Recheck, StatementChanges};
 
 #[derive(Error, Debug, Diagnostic, Clone, Default)]
 pub enum LogError {
@@ -2202,6 +2204,8 @@ pub struct LogMatcher {
     roots: HashMap<PathBuf, SourceTree>,
     /// See [`LogMatcher::generation()`].
     generation: u64,
+    /// See [`LogMatcher::changes_since()`].
+    history: statement_changes::ChangeHistory,
 }
 
 /// Options for matching log statements.
@@ -2354,6 +2358,12 @@ pub struct StatementMatch {
     pub id: StatementId,
     /// See [`LogMapping::explains_message()`].
     pub explains_message: bool,
+    /// True if the statement was found by reading the message in pieces, like a prefix that
+    /// no statement produced and then the statement's text, or a chain like `"outer: inner"`,
+    /// or by a prefix learned from such a reading.  Unlike a match of the whole message, that
+    /// depends on other statements than this one, so it has to be found again when any
+    /// statement is removed, see [`StatementChanges::recheck()`].
+    pub from_reading: bool,
     /// The offsets in the body of the text that the statement produced, which is all of the
     /// body unless the statement only produced some of it, like after a prefix, or the start
     /// of a chain of messages, like `"outer: inner"`.
@@ -2897,6 +2907,7 @@ impl LogMatcher {
         retval.extract = self.extract_log_statements_with(cache, tracker);
         errors.append(&mut retval.extract.errors);
         retval.extract.errors = errors;
+        self.record_changes();
         retval
     }
 
@@ -3456,10 +3467,12 @@ impl LogMatcher {
         text: &str,
         prefix: Option<&str>,
         explains_message: bool,
+        from_reading: bool,
     ) -> Option<StatementMatch> {
         Some(StatementMatch {
             id: self.statement_id(src_ref)?,
             explains_message,
+            from_reading,
             text: offsets_in(body, text)?,
             prefix: match prefix {
                 Some(prefix) => Some(offsets_in(body, prefix)?),
@@ -3527,8 +3540,14 @@ impl LogMatcher {
                     let prefix = message_source::prefix_end(trimmed, start)
                         .and_then(|end| trim_prefix(&trimmed[..end]));
                     let explains = explains_after_prefix(&src_ref, body, prefix);
-                    let found =
-                        self.to_statement_match(src_ref, body, &trimmed[start..], prefix, explains);
+                    let found = self.to_statement_match(
+                        src_ref,
+                        body,
+                        &trimmed[start..],
+                        prefix,
+                        explains,
+                        true,
+                    );
                     if found.is_some() {
                         return (found, Outcome::Learned);
                     }
@@ -3559,8 +3578,14 @@ impl LogMatcher {
                     debug_assert!(text.is_some(), "{:?} not in {trimmed:?}", source.text);
                     if let Some(text) = text {
                         let explains = explains_after_prefix(&source.stmt, body, prefix);
-                        let found =
-                            self.to_statement_match(source.stmt, body, text, prefix, explains);
+                        let found = self.to_statement_match(
+                            source.stmt,
+                            body,
+                            text,
+                            prefix,
+                            explains,
+                            true,
+                        );
                         if found.is_some() {
                             return (found, Outcome::Explained);
                         }
@@ -3568,8 +3593,9 @@ impl LogMatcher {
                 }
             }
         }
-        let found = best
-            .and_then(|src_ref| self.to_statement_match(src_ref, body, body, None, best_explains));
+        let found = best.and_then(|src_ref| {
+            self.to_statement_match(src_ref, body, body, None, best_explains, false)
+        });
         let outcome = if found.is_some() {
             Outcome::Direct
         } else {

@@ -20,7 +20,17 @@ pub enum FormatArgument {
 
 /// The normalized level of a log statement, derived from the name of the logging call.
 #[derive(
-    Copy, Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd, clap::ValueEnum,
+    Copy,
+    Clone,
+    Debug,
+    Serialize,
+    Deserialize,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    Hash,
+    clap::ValueEnum,
 )]
 pub enum LogLevel {
     Trace,
@@ -385,7 +395,7 @@ impl ArgCounter {
 /// matched against other kinds of statements when no `Log` statement matches.  The order in
 /// which the categories are tried is given by [`MessageCategory::match_priority`], not by the
 /// order of the variants.
-#[derive(Copy, Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum MessageCategory {
     /// A logging call, whose level is in `Statement::level`.
     Log,
