@@ -1,6 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::cache_db::FileKey;
 use crate::source_hier::SourceFileInfo;
 use crate::source_query::SourceQuery;
 use crate::{LogError, SourceLanguage};
@@ -20,6 +21,8 @@ pub struct CodeSource {
     pub(crate) filename: String,
     pub(crate) info: SourceFileInfo,
     pub(crate) buffer: String,
+    /// The key of the file's name and contents, for caching what is extracted from it.
+    pub(crate) key: FileKey,
 }
 
 impl CodeSource {
@@ -34,6 +37,7 @@ impl CodeSource {
         let mut bytes = Vec::new();
         match input.read_to_end(&mut bytes) {
             Ok(_) => {
+                let key = FileKey::of(path.file_name().unwrap_or_default(), &bytes);
                 // Source files are not always UTF-8, so replace any invalid sequences instead
                 // of giving up on the whole file.
                 let buffer = String::from_utf8(bytes)
@@ -43,6 +47,7 @@ impl CodeSource {
                     filename: path.to_string_lossy().to_string(),
                     buffer: parsable_buffer(info.language, buffer),
                     info,
+                    key,
                 })
             }
             Err(err) => Err(LogError::CannotReadSourceFile {
@@ -59,6 +64,7 @@ impl CodeSource {
             filename: path.to_string_lossy().to_string(),
             info: SourceFileInfo::new(language),
             buffer: parsable_buffer(language, input.to_string()),
+            key: FileKey::of(path.file_name().unwrap_or_default(), input.as_bytes()),
         }
     }
 }

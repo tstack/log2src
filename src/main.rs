@@ -3,8 +3,9 @@ use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser as ClapParse
 use colored_json::{ColoredFormatter, CompactFormatter, Styler};
 use indicatif::{ProgressBar, ProgressStyle};
 use log2src::{
-    Cache, LogCall, LogError, LogFormat, LogLevel, LogMapping, LogMatchOptions, LogMatcher, LogRef,
-    LogRefBuilder, ProgressTracker, ProgressUpdate, Revision, SourceLanguage, StatementRef,
+    Cache, CacheEntryInfo, LogCall, LogError, LogFormat, LogLevel, LogMapping, LogMatchOptions,
+    LogMatcher, LogRef, LogRefBuilder, ProgressTracker, ProgressUpdate, SourceLanguage,
+    StatementRef, CACHE_REVISION,
 };
 use miette::{miette, IntoDiagnostic, MietteHandlerOpts, Report};
 use serde::Serialize;
@@ -699,16 +700,6 @@ fn run_find(cli: &Cli, args: &FindArgs) -> miette::Result<()> {
     Ok(())
 }
 
-/// Read the JSON header on the first line of a cache entry.
-fn read_entry_header(entry_path: &Path) -> serde_json::Value {
-    fs::File::open(entry_path)
-        .ok()
-        .and_then(|file| BufReader::new(file).lines().next())
-        .and_then(|line| line.ok())
-        .and_then(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
-        .unwrap_or_default()
-}
-
 /// The files in the cache directory whose names match the given predicate, sorted.
 fn cache_files(cache: &Cache, predicate: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let Ok(dir) = fs::read_dir(&cache.location) else {
@@ -729,13 +720,21 @@ fn cache_files(cache: &Cache, predicate: impl Fn(&str) -> bool) -> Vec<PathBuf> 
     retval
 }
 
-/// The paths of the entries in the cache, or only the ones for the given sources.  Nested
-/// roots are merged when they are cached, so a source matches the entry of any root that
-/// contains it or that it contains.
-fn cache_entries(cache: &Cache, sources: &[String]) -> Vec<PathBuf> {
-    let entries = cache_files(cache, |name| name.starts_with("cache."));
+/// The databases in the cache, or only the ones for the given sources, with what they hold if
+/// they can be read.  Nested roots are merged when they are cached, so a source matches the
+/// entry of any root that contains it or that it contains.
+fn cache_entries(
+    cache: &Cache,
+    sources: &[String],
+) -> Vec<(PathBuf, Result<CacheEntryInfo, LogError>)> {
+    let entries = cache_files(cache, |name| name.ends_with(".db"))
+        .into_iter()
+        .map(|entry_path| {
+            let info = CacheEntryInfo::read(&entry_path);
+            (entry_path, info)
+        });
     if sources.is_empty() {
-        return entries;
+        return entries.collect();
     }
 
     let sources: Vec<PathBuf> = sources
@@ -745,12 +744,19 @@ fn cache_entries(cache: &Cache, sources: &[String]) -> Vec<PathBuf> {
             path.canonicalize().unwrap_or(path.to_owned())
         })
         .collect();
+    // The hash of a root is in the name of each of its databases, one for each layout of the
+    // tables.
+    let source_hashes: Vec<String> = sources
+        .iter()
+        .filter_map(|source| Cache::entry_root_hash(&cache.entry_path(source)).map(str::to_string))
+        .collect();
     entries
-        .into_iter()
-        .filter(|entry_path| {
-            let header = read_entry_header(entry_path);
-            let Some(root) = header.get("path").and_then(|root| root.as_str()) else {
-                return false;
+        .filter(|(entry_path, info)| {
+            let Some(root) = info.as_ref().ok().and_then(|info| info.root.as_ref()) else {
+                // One that this build can't read, like one with another layout, is only known
+                // by the hash of its root.
+                return Cache::entry_root_hash(entry_path)
+                    .is_some_and(|hash| source_hashes.iter().any(|source| source == hash));
             };
             let root = Path::new(root);
             sources
@@ -760,21 +766,30 @@ fn cache_entries(cache: &Cache, sources: &[String]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Print the header of each cache entry.
+/// Print what each cache entry holds.
 fn list_cache_entries(cache: &Cache, sources: &[String]) -> miette::Result<()> {
-    let current_revision = serde_json::to_value(Revision::Current).into_diagnostic()?;
-    for entry_path in cache_entries(cache, sources) {
-        let header = read_entry_header(&entry_path);
-        let size = fs::metadata(&entry_path).map_or(0, |meta| meta.len());
-        let revision = header.get("revision").cloned().unwrap_or_default();
-        let result = json!({
-            "entry": entry_path.to_string_lossy(),
-            "root": header.get("path"),
-            "revision": revision,
-            "timestamp": header.get("timestamp"),
-            "size": size,
-            "stale": revision != current_revision,
-        });
+    for (entry_path, info) in cache_entries(cache, sources) {
+        let size: u64 = std::iter::once(entry_path.clone())
+            .chain(Cache::entry_sidecars(&entry_path))
+            .filter_map(|path| fs::metadata(path).ok())
+            .map(|meta| meta.len())
+            .sum();
+        let result = match info {
+            Ok(info) => json!({
+                "entry": entry_path.to_string_lossy(),
+                "root": info.root,
+                "revisions": info.revisions,
+                "timestamp": info.last_sync,
+                "files": info.files,
+                "size": size,
+                "stale": !info.revisions.contains(&CACHE_REVISION),
+            }),
+            Err(err) => json!({
+                "entry": entry_path.to_string_lossy(),
+                "size": size,
+                "error": err.to_string(),
+            }),
+        };
         if !print_json(&result) {
             break;
         }
@@ -797,19 +812,28 @@ fn run_cache(cli: &Cli, command: &CacheCommand) -> miette::Result<()> {
             list_cache_entries(&cache, &cli.sources)?;
         }
         CacheCommand::Clear => {
-            let mut paths = cache_entries(&cache, &cli.sources);
-            if cli.sources.is_empty() {
-                // The temporary files left behind if saving an entry was interrupted.
-                paths.extend(cache_files(&cache, |name| {
-                    name.starts_with(".tmp") && name.ends_with(".tmp")
-                }));
-            }
-            for entry_path in paths {
-                fs::remove_file(&entry_path).map_err(|err| LogError::FailedToWriteCache {
+            let entries = cache_entries(&cache, &cli.sources);
+            for (entry_path, _) in &entries {
+                Cache::remove_entry(entry_path).map_err(|err| LogError::FailedToWriteCache {
                     source: Arc::new(err),
                 })?;
                 if cli.verbose {
                     eprintln!("Removed {}", entry_path.display());
+                }
+            }
+            if cli.sources.is_empty() {
+                // The files that the roots were cached in before there was a database for each
+                // one, and the temporary files left behind if saving one was interrupted.
+                for path in cache_files(&cache, |name| {
+                    name.starts_with("cache.")
+                        || (name.starts_with(".tmp") && name.ends_with(".tmp"))
+                }) {
+                    fs::remove_file(&path).map_err(|err| LogError::FailedToWriteCache {
+                        source: Arc::new(err),
+                    })?;
+                    if cli.verbose {
+                        eprintln!("Removed {}", path.display());
+                    }
                 }
             }
         }

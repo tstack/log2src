@@ -1,5 +1,4 @@
 use directories::ProjectDirs;
-use indicatif::HumanBytes;
 use itertools::Itertools;
 use miette::Diagnostic;
 use rayon::prelude::*;
@@ -11,16 +10,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::ops::{Deref, Range};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 use std::{fs, io};
-use tempfile::NamedTempFile;
 use thiserror::Error;
 use tree_sitter::{Language, Query};
 
+mod cache_db;
 mod code_source;
 mod java_symbols;
 mod log_format;
@@ -37,11 +34,15 @@ mod wrappers;
 // TODO: doesn't need to be exposed if we can clean up the arguments to do_mapping
 use crate::java_symbols::{JavaSymbols, MessageRef, StringConstant};
 use crate::prefilter::{Prefilter, StatementID};
-use crate::progress::{ProgressReader, WorkGuard};
-use crate::source_hier::{ScanEvent, SourceFileID, SourceHierContent, SourceHierTree};
+use crate::progress::WorkGuard;
+use crate::source_hier::{
+    ScanEvent, SourceFileID, SourceHierContent, SourceHierTree, TreeEntry, TreeEntryFile,
+};
 use crate::source_query::ConcatPart;
 use crate::source_ref::{ChainFrame, FormatArgument, Splice};
 use crate::value_kind::SplitOrder;
+pub use cache_db::CacheEntryInfo;
+use cache_db::{CacheDb, FileKey, FileRow, LoadedFile};
 pub use code_source::CodeSource;
 pub use log_format::LogFormat;
 pub use match_stats::{match_stats, take_match_stats, MatchStats, PhaseStats};
@@ -142,52 +143,41 @@ impl Cache {
         Ok(Cache { location })
     }
 
-    /// The path of the entry that holds the log statements for the given source root.
+    /// The path of the database that holds the log statements for the given source root.
     pub fn entry_path(&self, root: &Path) -> PathBuf {
         let root = root.canonicalize().unwrap_or(root.to_owned());
         self.location.join(to_cached_name(&root))
     }
-}
 
-#[derive(Serialize, Deserialize, Debug)]
-pub enum CacheEntrySchema {
-    #[serde(
-        rename = "https://raw.githubusercontent.com/ttiimm/log2src/refs/heads/main/schemas/cache-header-v1.json"
-    )]
-    V1,
-}
+    /// The files that SQLite keeps next to the database at `path`, see [`Self::entry_path()`].
+    pub fn entry_sidecars(path: &Path) -> impl Iterator<Item = PathBuf> {
+        cache_db::sidecar_paths(path).into_iter()
+    }
 
-/// The revision value is a simple way to invalidate the cache entries by changing the number.
-#[derive(Serialize, Deserialize, Debug)]
-pub enum Revision {
-    #[serde(rename = "71")]
-    Current,
-}
+    /// The hash of the root in the name of the database at `path`, see [`Self::entry_path()`],
+    /// which is the same for the databases of the root with any layout of the tables.
+    pub fn entry_root_hash(path: &Path) -> Option<&str> {
+        let name = path.file_name()?.to_str()?.strip_suffix(".db")?;
+        let (rest, version) = name.rsplit_once(".v")?;
+        if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let hash = rest.get(rest.len().checked_sub(ENTRY_HASH_DIGITS)?..)?;
+        let before = &rest[..rest.len() - hash.len()];
+        (hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && (before.is_empty() || before.ends_with('-')))
+        .then_some(hash)
+    }
 
-#[derive(Serialize, Deserialize, Debug)]
-pub enum CacheEntryFormat {
-    Bincode,
-}
-
-/// Header for an entry in the cache.  Currently, this is more of interest to humans than machines.
-#[derive(Serialize, Deserialize, Debug)]
-pub struct CacheEntryHeader {
-    #[serde(rename = "$schema")]
-    pub schema: CacheEntrySchema,
-    pub revision: Revision,
-    pub format: CacheEntryFormat,
-    pub path: String,
-    pub timestamp: u64,
-}
-
-fn to_write_cache_error<E>(err: E) -> LogError
-where
-    E: Error + Send + Sync + 'static,
-{
-    LogError::FailedToWriteCache {
-        source: Arc::new(err),
+    /// Remove the database at `path`, see [`Self::entry_path()`], with the files next to it.
+    pub fn remove_entry(path: &Path) -> io::Result<()> {
+        cache_db::remove_db(path)
     }
 }
+
+/// The revision of what extraction produces, which is bumped whenever that changes.  A cache
+/// database keeps what each revision extracted separately, and only this one's are used.
+pub const CACHE_REVISION: u32 = 71;
 
 /// A log statement and the file it is in, which has the details shared by all of the
 /// statements in the file.  This is what the matching API returns, and it serializes to a
@@ -250,10 +240,15 @@ impl Deref for StatementRef<'_> {
 /// Collection of log statements in a single source file
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StatementsInFile {
+    /// The path of the file.  Like `id` and `epoch`, it is not part of what is cached for the
+    /// file's contents, see [`cache_db`], but kept with the file's row.
+    #[serde(skip)]
     pub path: String,
     pub language: SourceLanguage,
+    #[serde(skip)]
     id: SourceFileID,
     /// The [`SourceHierTree::epoch()`] that `id` was given out in, for [`StatementId`].
+    #[serde(skip)]
     epoch: u64,
     /// The statements with a string-literal message.  Use `statements()` to also get the ones
     /// whose message is a constant.
@@ -446,13 +441,12 @@ pub struct FoundFile<'a> {
 /// by name with the directory they are in, relative to the root, and each directory is stored
 /// once, since most of them hold several files.  The names are kept as they are, since they
 /// might not be UTF-8.
-#[derive(Serialize, Deserialize, Debug, Default)]
+#[derive(Debug, Default)]
 struct FileIndex {
     /// The directories with files, relative to the root.
     dirs: Vec<OsString>,
     /// The index of each of `dirs`, to add files.  It isn't cached, so it is rebuilt when a file
     /// is first added after loading.
-    #[serde(skip)]
     dir_ids: HashMap<OsString, u32>,
     /// The files by name, with their IDs and the indexes of their directories.
     files: HashMap<OsString, Vec<(SourceFileID, u32)>>,
@@ -541,13 +535,12 @@ impl<'a> FoundFile<'a> {
 }
 
 /// Collection of individual source files under a root path
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Debug)]
 pub struct SourceTree {
     pub tree: SourceHierTree,
     pub files_with_statements: HashMap<SourceFileID, StatementsInFile>,
     /// Most log statements only have the file name, so we keep an extra map from the name
     /// to the source file IDs to speed up matches.
-    #[serde(skip)]
     pub file_name_to_sources: HashMap<String, Vec<SourceFileID>>,
     /// Every file found in the tree, see [`FileIndex`].
     found_files: FileIndex,
@@ -556,47 +549,52 @@ pub struct SourceTree {
     /// are needed, since building them for a big tree takes a while and the statements usually
     /// change more than once before then, like after loading the cache and again after deriving
     /// the statements for calls through wrappers.
-    #[serde(skip)]
     log_prefilter: OnceLock<Prefilter>,
     /// Finds the statements that are not logging calls that can be matched to all of a log
     /// message when no logging call matches, like a `println!()` or the message of an
     /// exception that was logged, but only when that is asked for, see
     /// [`LogMatchOptions::fallback`].
-    #[serde(skip)]
     fallback_prefilter: OnceLock<Prefilter>,
     /// Finds the candidate statements for the parts of a log message, for
     /// [`message_source::best_log_source`], which only uses the ones with enough literal text.
-    #[serde(skip)]
     find_prefilter: OnceLock<Prefilter>,
     /// The statements that matched log messages with a given file name and line number.  They
     /// are tried before the prefilter when another message has the same file and line.  An
     /// entry without statements is for a message that matched nothing, so the next ones with
     /// the same file and line are not looked for again.  Cleared whenever the statements change.
-    #[serde(skip)]
     line_cache: RwLock<LineCache>,
     /// The source files that a file name in a log message refers to, sorted, for the names that
     /// were looked up.  A name that is not the name of any file, like a partial path, is looked
     /// for in all of the paths, which is too slow to do for every statement found by the
     /// prefilter.  Cleared whenever the statements change.
-    #[serde(skip)]
     files_by_name: RwLock<HashMap<String, Arc<[SourceFileID]>>>,
     /// The prefixes that were found in front of the messages of a statement, like the device
     /// name that the Linux kernel's `dev_info()` adds, so the next message from the statement
     /// is matched without looking for the prefix again, see `learned_match()`.  Cleared
     /// whenever the statements change.
-    #[serde(skip)]
     learned_prefixes: RwLock<HashMap<StatementID, Vec<LearnedPrefix>>>,
     /// The logging functions/macros/methods called by the statements under this root, keyed by
     /// the name of the call.  Rebuilt after loading/extracting.
-    #[serde(skip)]
     pub log_calls: BTreeMap<String, LogCall>,
     /// The languages of the files with statements under this root.  Rebuilt with `log_calls`.
-    #[serde(skip)]
     pub languages: BTreeSet<SourceLanguage>,
     /// Set after the first cache lookup or extraction. Loading a cache entry after that could
     /// overwrite the live tree.
-    #[serde(skip)]
     skip_cache_load: bool,
+    /// The key of the contents of each file that was read, see [`FileKey`].
+    file_keys: HashMap<SourceFileID, FileKey>,
+    /// What changed since the tree was loaded from the cache or saved to it.
+    unsaved: Mutex<UnsavedChanges>,
+}
+
+/// The files of a [`SourceTree`] that need to be saved to the cache.
+#[derive(Debug)]
+struct UnsavedChanges {
+    /// True if the tree was not loaded from the cache, so all of it is saved, replacing what
+    /// is there.
+    all: bool,
+    /// The paths, relative to the root, of the files that were added, changed or removed.
+    paths: BTreeSet<PathBuf>,
 }
 
 /// A logging function/macro/method, like `ws_debug` or `logger.info`, and the levels of the
@@ -898,6 +896,112 @@ struct MessageRefSummary {
 }
 
 impl SourceTree {
+    fn new(tree: SourceHierTree) -> Self {
+        Self {
+            tree,
+            files_with_statements: HashMap::new(),
+            file_name_to_sources: HashMap::new(),
+            found_files: FileIndex::default(),
+            log_prefilter: OnceLock::new(),
+            fallback_prefilter: OnceLock::new(),
+            find_prefilter: OnceLock::new(),
+            line_cache: RwLock::default(),
+            files_by_name: RwLock::default(),
+            learned_prefixes: RwLock::default(),
+            log_calls: BTreeMap::new(),
+            languages: BTreeSet::new(),
+            skip_cache_load: false,
+            file_keys: HashMap::new(),
+            unsaved: Mutex::new(UnsavedChanges {
+                all: true,
+                paths: BTreeSet::new(),
+            }),
+        }
+    }
+
+    /// Save the changes to this tree to its cache database, see [`LogMatcher::cache_to()`].
+    /// Returns the number of files saved.
+    fn save_to(&self, cache: &Cache, root_path: &Path) -> Result<u64, LogError> {
+        let mut unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+        if unsaved.all && matches!(self.tree.root_node.content, SourceHierContent::Unknown {}) {
+            // The tree was never synced, so it has nothing to save, and saving it would throw
+            // out what another process saved.
+            return Ok(0);
+        }
+        if !unsaved.all && unsaved.paths.is_empty() {
+            return Ok(0);
+        }
+        let entries: Vec<(PathBuf, Option<TreeEntry>)> = if unsaved.all {
+            self.tree
+                .entries()
+                .into_iter()
+                .map(|entry| (entry.rel_path.clone(), Some(entry)))
+                .collect()
+        } else {
+            unsaved
+                .paths
+                .iter()
+                .map(|rel_path| (rel_path.clone(), self.tree.entry(rel_path)))
+                .collect()
+        };
+        let config = bincode::config::standard();
+        // Encoding the statements is most of the work for a big tree, so it's done in parallel.
+        type Encoded = (PathBuf, Option<(FileRow, Option<Vec<u8>>)>);
+        let rows: Vec<Result<Encoded, LogError>> = entries
+            .into_par_iter()
+            .map(|(rel_path, entry)| {
+                let Some(entry) = entry else {
+                    return Ok((rel_path, None));
+                };
+                let key = self
+                    .file_keys
+                    .get(&entry.id)
+                    .copied()
+                    .filter(|_| entry.scanned && entry.file.is_some());
+                let sif = key.and(self.files_with_statements.get(&entry.id));
+                let data = sif
+                    .map(|sif| bincode::serde::encode_to_vec(sif, config))
+                    .transpose()
+                    .map_err(cache_db::write_error)?;
+                let row = FileRow {
+                    rel_path: entry.rel_path,
+                    id: entry.id,
+                    epoch: sif.map(|sif| sif.epoch),
+                    state: entry.file.map(|file| (file.last_modified_time, file.size)),
+                    key,
+                };
+                Ok((rel_path, Some((row, data))))
+            })
+            .collect();
+
+        let mut db = CacheDb::create(&cache.location.join(to_cached_name(root_path)))?;
+        let tx = db.write()?;
+        if unsaved.all {
+            tx.clear_files()?;
+        }
+        let mut retval: u64 = 0;
+        for row in rows {
+            match row? {
+                (_, Some((row, data))) => {
+                    if let Some(key) = &row.key {
+                        tx.put_extract(key, CACHE_REVISION, data.as_deref())?;
+                    }
+                    tx.put_file(&row)?;
+                }
+                (rel_path, None) => tx.delete_file(&rel_path)?,
+            }
+            retval += 1;
+        }
+        tx.set_meta("root", cache_db::root_value(root_path))?;
+        tx.set_meta("last_sync", cache_db::now_secs())?;
+        tx.commit()?;
+        unsaved.all = false;
+        unsaved.paths.clear();
+        // The file the root was cached in before.
+        let _ = fs::remove_file(cache.location.join(to_legacy_cached_name(root_path)));
+        Ok(retval)
+    }
+
     /// Turn the log calls whose message is a constant into statements.  The constants are
     /// usually defined in other files, so this needs to be redone whenever any file changes.
     fn resolve_message_refs(&mut self) -> MessageRefSummary {
@@ -2170,7 +2274,64 @@ fn offsets_in(body: &str, part: &str) -> Option<(u32, u32)> {
     Some((u32::try_from(start).ok()?, u32::try_from(end).ok()?))
 }
 
+/// The number of hex digits of the hash of a root's path in the name of its database, see
+/// [`to_cached_name()`].  64 bits is plenty to tell apart the roots of one user.
+const ENTRY_HASH_DIGITS: usize = 16;
+
+/// The most characters of a root's base name in the name of its database.
+const ENTRY_NAME_CHARS: usize = 32;
+
+/// The name of the database of the root at `path`: part of the root's base name, so a person can
+/// tell which root it's for, a hash of the path, which is what tells the roots apart, and the
+/// layout of the tables, like `linux-7625a44db62bffff.v2.db`.  The base name only keeps letters,
+/// digits, `_` and `-`, so it can't be mistaken for the rest.
 fn to_cached_name(path: &Path) -> String {
+    let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    let hash: String = digest[..ENTRY_HASH_DIGITS / 2]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let name: String = path
+        .file_name()
+        .map(|name| {
+            name.to_string_lossy()
+                .chars()
+                .take(ENTRY_NAME_CHARS)
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let version = cache_db::SCHEMA_VERSION;
+    if name.is_empty() {
+        format!("{hash}.v{version}.db")
+    } else {
+        format!("{name}-{hash}.v{version}.db")
+    }
+}
+
+/// The path of a file relative to the root it is under, which is empty for a root that is a
+/// file.
+fn rel_path<'a>(root_path: &Path, path: &'a Path) -> &'a Path {
+    path.strip_prefix(root_path).unwrap_or(Path::new(""))
+}
+
+/// The path of a file from its path relative to the root it is under, see [`rel_path()`].
+fn full_path(root_path: &Path, rel_path: &Path) -> PathBuf {
+    if rel_path.as_os_str().is_empty() {
+        root_path.to_path_buf()
+    } else {
+        root_path.join(rel_path)
+    }
+}
+
+/// The name of the file that a root was cached in before there was a database for each one.
+fn to_legacy_cached_name(path: &Path) -> String {
     format!(
         "cache.{:x}",
         Sha256::digest(path.as_os_str().as_encoded_bytes())
@@ -2318,44 +2479,121 @@ impl LogMatcher {
         Some(PathBuf::from(without_drive))
     }
 
-    fn load_cache_entry(path: &Path, input: impl Read) -> Result<SourceTree, LogError> {
-        let mut reader = BufReader::new(input);
-        let mut header_str = String::new();
-        reader
-            .read_line(&mut header_str)
-            .map_err(|err| LogError::FailedToReadCache {
-                path: path.to_owned(),
-                source: Arc::new(err),
-            })?;
-        // We're deserializing the header to check for garbage and version compatibility.
-        let _header = serde_json::from_str::<CacheEntryHeader>(&header_str).map_err(|_err| {
-            LogError::OldCacheEntry {
-                path: path.to_owned(),
+    /// Load a root's tree and statements from its cache database.  The files that this
+    /// revision did not extract, or that could not be read before, are left to be scanned.
+    fn load_cache_entry(
+        root_path: &Path,
+        db: &CacheDb,
+        on_row: impl FnMut(),
+    ) -> Result<SourceTree, LogError> {
+        let files = db.load_files(CACHE_REVISION, on_row)?;
+        let config = bincode::config::standard();
+        let mut entries: Vec<TreeEntry> = Vec::with_capacity(files.len());
+        // The statements and the keys of the entries that have them, by the entry's index.
+        let mut sifs: Vec<(usize, StatementsInFile)> = Vec::new();
+        let mut keys: Vec<(usize, FileKey)> = Vec::new();
+        let mut seen_ids: HashSet<SourceFileID> = HashSet::with_capacity(files.len());
+        let mut duplicates: Vec<usize> = Vec::new();
+        for LoadedFile { row, extract } in files {
+            let index = entries.len();
+            let path = full_path(root_path, &row.rel_path);
+            let file = match (SourceLanguage::from_path(&path), row.state) {
+                (Some(language), Some((last_modified_time, size))) => Some(TreeEntryFile {
+                    language,
+                    last_modified_time,
+                    size,
+                }),
+                // A file in a language that is not scanned, or that was not when it was saved,
+                // which is synced again if it is now.
+                _ => None,
+            };
+            let mut scanned = file.is_none();
+            if let (Some(_), Some(key), Some(data)) = (&file, row.key, extract) {
+                match data {
+                    None => scanned = true,
+                    Some(data) => {
+                        let decoded =
+                            bincode::serde::decode_from_slice::<StatementsInFile, _>(&data, config);
+                        if let (Ok((mut sif, _)), Some(epoch)) = (decoded, row.epoch) {
+                            sif.path = path.to_string_lossy().to_string();
+                            sif.id = row.id;
+                            sif.epoch = epoch;
+                            sifs.push((index, sif));
+                            scanned = true;
+                        }
+                    }
+                }
+                if scanned {
+                    keys.push((index, key));
+                }
             }
-        })?;
-        // XXX check that the path matches?
-        let mut decoded_root: SourceTree =
-            bincode::serde::decode_from_std_read(&mut reader, bincode::config::standard())
-                .map_err(|err| LogError::FailedToReadCache {
-                    path: path.to_owned(),
-                    source: Arc::new(err),
-                })?;
-        for sif in decoded_root.files_with_statements.values() {
+            if !seen_ids.insert(row.id) {
+                duplicates.push(index);
+            }
+            entries.push(TreeEntry {
+                rel_path: row.rel_path,
+                id: row.id,
+                file,
+                scanned,
+            });
+        }
+        // Two processes that added files at the same time could have given the same ID to
+        // different files.  The files after the first get new IDs, like new files do.
+        let mut next_id = entries
+            .iter()
+            .map(|entry| entry.id.to_raw().saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        for index in &duplicates {
+            entries[*index].id = SourceFileID::from_raw(next_id);
+            next_id = next_id.saturating_add(1);
+        }
+        let ids: Vec<SourceFileID> = entries.iter().map(|entry| entry.id).collect();
+        let found: Vec<PathBuf> = entries
+            .iter()
+            .map(|entry| full_path(root_path, &entry.rel_path))
+            .collect();
+        let reassigned: BTreeSet<PathBuf> = duplicates
+            .iter()
+            .map(|index| entries[*index].rel_path.clone())
+            .collect();
+
+        let mut retval = SourceTree::new(SourceHierTree::from_entries(root_path, entries));
+        for (path, id) in found.iter().zip(&ids) {
+            retval.found_files.add(root_path, path, *id);
+        }
+        for (index, key) in keys {
+            retval.file_keys.insert(ids[index], key);
+        }
+        let epoch = retval.tree.epoch();
+        for (index, mut sif) in sifs {
+            if sif.id != ids[index] {
+                sif.id = ids[index];
+                sif.epoch = epoch;
+            }
             sif.to_lookup_pair().into_iter().for_each(|(name, sid)| {
-                decoded_root
+                retval
                     .file_name_to_sources
                     .entry(name)
                     .or_default()
                     .push(sid);
             });
+            retval.files_with_statements.insert(sif.id, sif);
         }
-        decoded_root.resolve_message_refs();
-        decoded_root.prune_log_calls();
-        for sif in decoded_root.files_with_statements.values_mut() {
+        *retval
+            .unsaved
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = UnsavedChanges {
+            all: false,
+            paths: reassigned,
+        };
+        retval.resolve_message_refs();
+        retval.prune_log_calls();
+        for sif in retval.files_with_statements.values_mut() {
             sif.rekey();
         }
-        decoded_root.rebuild_prefilter();
-        Ok(decoded_root)
+        retval.rebuild_prefilter();
+        Ok(retval)
     }
 
     /// Try to load SourceTrees from the cache for roots that have yet to be looked up or scanned.
@@ -2368,52 +2606,73 @@ impl LogMatcher {
         let mut old_roots: HashMap<PathBuf, SourceTree> = HashMap::new();
         let mut retval: Vec<LogError> = Vec::new();
         std::mem::swap(&mut self.roots, &mut old_roots);
-        let entries: Vec<(PathBuf, SourceTree, PathBuf, u64)> = old_roots
+        // The database of each root that has one, with its number of files.
+        type Opened = Option<Result<(CacheDb, u64), LogError>>;
+        let entries: Vec<(PathBuf, SourceTree, Opened)> = old_roots
             .into_iter()
             .map(|(root_path, old_root)| {
-                let cached_path = cache.location.join(to_cached_name(&root_path));
-                let size = if old_root.skip_cache_load {
-                    0
+                let opened = if old_root.skip_cache_load {
+                    None
                 } else {
-                    fs::metadata(&cached_path).map_or(0, |meta| meta.len())
+                    let db_path = cache.location.join(to_cached_name(&root_path));
+                    CacheDb::open_existing(&db_path)
+                        .and_then(|db| {
+                            db.map(|db| db.file_count().map(|count| (db, count)))
+                                .transpose()
+                        })
+                        .transpose()
                 };
-                (root_path, old_root, cached_path, size)
+                (root_path, old_root, opened)
             })
             .collect();
-        let total_size = entries.iter().map(|entry| entry.3).sum();
-        let work_guard = tracker.doing_work(total_size, "bytes".to_string());
+        let total_files = entries
+            .iter()
+            .map(|entry| match &entry.2 {
+                Some(Ok((_, count))) => *count,
+                _ => 0,
+            })
+            .sum();
+        let work_guard = tracker.doing_work(total_files, "files".to_string());
         let mut found = 0;
         let mut not_found = 0;
         let mut skipped = 0;
         let mut current = 0;
-        for (root_path, old_root, cached_path, size) in entries {
+        for (root_path, old_root, opened) in entries {
             if old_root.skip_cache_load {
                 current += 1;
                 self.roots.insert(root_path, old_root);
                 continue;
             }
-            let start = work_guard.completed();
-            let mut new_root = if let Ok(file) = File::open(&cached_path) {
-                let reader = ProgressReader::new(file, &work_guard);
-                match Self::load_cache_entry(&cached_path, reader) {
-                    Ok(new_root) => {
-                        found += 1;
-                        new_root
-                    }
-                    Err(err) => {
-                        skipped += 1;
-                        retval.push(err);
-                        old_root
+            let mut new_root = match opened {
+                Some(Ok((db, count))) => {
+                    let start = work_guard.completed();
+                    let loaded = Self::load_cache_entry(&root_path, &db, || work_guard.inc(1));
+                    // An entry that failed will not have been read all the way through.
+                    work_guard.inc(count.saturating_sub(work_guard.completed() - start));
+                    match loaded {
+                        Ok(new_root) => {
+                            found += 1;
+                            new_root
+                        }
+                        Err(err) => {
+                            skipped += 1;
+                            retval.push(err);
+                            old_root
+                        }
                     }
                 }
-            } else {
-                not_found += 1;
-                old_root
+                Some(Err(err)) => {
+                    skipped += 1;
+                    retval.push(err);
+                    old_root
+                }
+                None => {
+                    not_found += 1;
+                    old_root
+                }
             };
             new_root.skip_cache_load = true;
             self.roots.insert(root_path, new_root);
-            // An entry that was skipped will not have been read all the way through.
-            work_guard.inc(size.saturating_sub(work_guard.completed() - start));
         }
         if found > 0 {
             self.generation += 1;
@@ -2426,59 +2685,24 @@ impl LogMatcher {
         retval
     }
 
-    /// Save the log statements to the cache.
+    /// Save the changes to the log statements to the cache: for each root, the files that were
+    /// added, changed or removed since it was loaded from the cache or last saved, or all of
+    /// them if it was not loaded from the cache.
     pub fn cache_to(&self, cache: &Cache, tracker: &ProgressTracker) -> Result<(), LogError> {
         tracker.begin_step(format!(
             "Saving log statements to: {}",
             cache.location.display()
         ));
-        let mut total_size: u64 = 0;
         let work_guard = tracker.doing_work(self.roots.len() as u64, "root".to_string());
+        let mut saved: u64 = 0;
         for (root_path, root) in &self.roots {
-            let cached_name = to_cached_name(root_path);
-            let tmp_path = {
-                fs::create_dir_all(&cache.location).map_err(to_write_cache_error)?;
-                let mut file =
-                    NamedTempFile::with_suffix_in(".tmp", &cache.location).map_err(|err| {
-                        LogError::FailedToWriteCache {
-                            source: Arc::new(err),
-                        }
-                    })?;
-                // Write a JSON header as the first line so that a user can figure out what this
-                // file is.  It can also be used in the future if the file format needs to change.
-                let header = CacheEntryHeader {
-                    schema: CacheEntrySchema::V1,
-                    revision: Revision::Current,
-                    format: CacheEntryFormat::Bincode,
-                    path: root_path.to_string_lossy().to_string(),
-                    timestamp: SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
-                };
-                serde_json::to_writer(&file, &header).map_err(to_write_cache_error)?;
-                file.write_all("\n".as_bytes())
-                    .map_err(to_write_cache_error)?;
-                // bincode writes each field on its own, which is a lot of small writes.
-                let mut writer = BufWriter::new(&mut file);
-                bincode::serde::encode_into_std_write(
-                    root,
-                    &mut writer,
-                    bincode::config::standard(),
-                )
-                .map_err(to_write_cache_error)?;
-                writer.flush().map_err(to_write_cache_error)?;
-                drop(writer);
-                total_size = total_size.saturating_add(file.stream_position().unwrap_or(0));
-                file.into_temp_path()
-            };
-            fs::rename(tmp_path, cache.location.join(cached_name)).map_err(to_write_cache_error)?;
+            saved += root.save_to(cache, root_path)?;
             work_guard.inc(1);
         }
         tracker.end_step(format!(
-            "{} files totaling {}",
-            self.roots.len(),
-            HumanBytes(total_size)
+            "{} files saved for {} roots",
+            saved,
+            self.roots.len()
         ));
 
         Ok(())
@@ -2536,21 +2760,7 @@ impl LogMatcher {
         });
         self.roots
             .entry(path.to_owned())
-            .or_insert_with(|| SourceTree {
-                tree: SourceHierTree::from(&path),
-                files_with_statements: HashMap::new(),
-                file_name_to_sources: HashMap::new(),
-                found_files: FileIndex::default(),
-                log_prefilter: OnceLock::new(),
-                fallback_prefilter: OnceLock::new(),
-                find_prefilter: OnceLock::new(),
-                line_cache: RwLock::default(),
-                files_by_name: RwLock::default(),
-                learned_prefixes: RwLock::default(),
-                log_calls: BTreeMap::new(),
-                languages: BTreeSet::new(),
-                skip_cache_load: false,
-            });
+            .or_insert_with(|| SourceTree::new(SourceHierTree::from(&path)));
         self.generation += 1;
         retval.added = true;
         retval.replaced.sort();
@@ -2616,7 +2826,19 @@ impl LogMatcher {
                 .count();
             let guard = tracker.doing_work(new_files as u64, "files".to_string());
             let mut new_files = Vec::with_capacity(new_files);
+            let unsaved = coll
+                .unsaved
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
             for event in events {
+                let (ScanEvent::NewFile(path, _)
+                | ScanEvent::NewUnsupportedFile(path, _)
+                | ScanEvent::DeletedFile(path, _)) = &event;
+                if !unsaved.all {
+                    unsaved
+                        .paths
+                        .insert(rel_path(&coll.tree.root_path, path).to_path_buf());
+                }
                 match event {
                     ScanEvent::NewFile(path, info) => {
                         indexed_file |= coll.found_files.add(&coll.tree.root_path, &path, info.id);
@@ -2637,13 +2859,15 @@ impl LogMatcher {
                                 ids.retain_mut(|elem| *elem != id);
                             });
                         }
+                        coll.file_keys.remove(&id);
                         coll.found_files.remove(&path, id);
                     }
                 }
             }
             // Each file is read and extracted by the same worker, so the work is spread over all
             // of the threads and only the files being worked on are in memory.
-            let results: Vec<Result<Option<StatementsInFile>, (PathBuf, LogError)>> = new_files
+            type Extracted = (SourceFileID, FileKey, Option<StatementsInFile>);
+            let results: Vec<Result<Extracted, (PathBuf, LogError)>> = new_files
                 .into_par_iter()
                 .map(|(path, info)| {
                     let code = File::open(&path)
@@ -2653,9 +2877,11 @@ impl LogMatcher {
                         })
                         .and_then(|file| CodeSource::new(&path, info, file));
                     match code {
-                        Ok(code) => {
-                            Ok(extract_logging_guarded(std::slice::from_ref(&code), &guard).pop())
-                        }
+                        Ok(code) => Ok((
+                            code.info.id,
+                            code.key,
+                            extract_logging_guarded(std::slice::from_ref(&code), &guard).pop(),
+                        )),
                         Err(err) => {
                             guard.inc(1);
                             Err((path, err))
@@ -2666,8 +2892,9 @@ impl LogMatcher {
             let mut unreadable: Vec<PathBuf> = Vec::new();
             for result in results {
                 match result {
-                    Ok(sif) => {
+                    Ok((id, key, sif)) => {
                         retval.new += 1;
+                        coll.file_keys.insert(id, key);
                         if let Some(mut sif) = sif {
                             // The file's ID was given out by this tree as it is now, since a
                             // file with statements from earlier is kept with its old ID.
@@ -4403,6 +4630,7 @@ mod tests {
     use super::*;
     use insta::{assert_snapshot, assert_yaml_snapshot};
     use std::ptr;
+    use std::time::SystemTime;
 
     fn from_log_format_and_line<'a>(buffer: &'a str, log_format: LogFormat) -> LogRef<'a> {
         let captures = log_format.captures(buffer).unwrap();
@@ -5704,6 +5932,225 @@ void report(const char *first, const char *second) {
         assert_eq!(later.statements().count(), matcher.statements().count());
     }
 
+    /// Write a C file under `root` with one statement, whose text has `text`.
+    fn write_c_file(root: &Path, name: &str, text: &str) {
+        fs::create_dir_all(root).unwrap();
+        fs::write(
+            root.join(name),
+            format!("void f(int x) {{ printf(\"{text} %d\\n\", x); }}\n"),
+        )
+        .unwrap();
+    }
+
+    /// The number of files saved by `cache_to()`.
+    fn save_count(matcher: &LogMatcher, cache: &Cache) -> u64 {
+        matcher
+            .roots
+            .iter()
+            .map(|(root_path, root)| root.save_to(cache, root_path).unwrap())
+            .sum()
+    }
+
+    /// The ID, written out, of the statement whose text has `text`.
+    fn id_of(matcher: &LogMatcher, text: &str) -> String {
+        let stmt = matcher
+            .statements()
+            .find(|stmt| stmt.text.contains(text))
+            .unwrap();
+        matcher.statement_id(stmt).unwrap().to_string()
+    }
+
+    /// The text of the statement with the given ID, written out.
+    fn text_of(matcher: &LogMatcher, id: &str) -> Option<String> {
+        matcher
+            .statement(id.parse().unwrap())
+            .map(|stmt| stmt.text.clone())
+    }
+
+    /// Saving after a change only writes the files that changed, and another process that
+    /// loads the cache has the same statements, with the same IDs.
+    #[test]
+    fn test_cache_saves_changes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("src");
+        write_c_file(&root, "a.c", "alpha");
+        write_c_file(&root, "b.c", "bravo");
+        write_c_file(&root, "c.c", "charlie");
+        fs::write(root.join("notes.txt"), "notes").unwrap();
+        let cache = Cache {
+            location: temp_dir.path().join("cache"),
+        };
+        let tracker = ProgressTracker::new();
+        let load = || {
+            let mut matcher = LogMatcher::new();
+            matcher.add_root(&root).unwrap();
+            let summary = matcher.refresh(Some(&cache), &tracker);
+            assert!(summary.cache_errors.is_empty());
+            assert!(summary.extract.errors.is_empty());
+            (matcher, summary)
+        };
+
+        let (first, summary) = load();
+        assert_eq!(summary.extract.new, 3);
+        assert_eq!(save_count(&first, &cache), 4);
+        assert_eq!(save_count(&first, &cache), 0);
+        let alpha = id_of(&first, "alpha");
+        assert!(cache.entry_path(&root).exists());
+
+        // Another process loads the statements without extracting them, with the same IDs.
+        let (second, summary) = load();
+        assert_eq!(summary.changes(), 0);
+        assert_eq!(second.statements().count(), 3);
+        assert_eq!(text_of(&second, &alpha), text_of(&first, &alpha));
+        assert!(second.find_file(Path::new("notes.txt")).is_some());
+
+        // Only the file that changed is saved, and then only the one that was removed.
+        write_c_file(&root, "b.c", "bravo again");
+        let (mut third, summary) = load();
+        assert_eq!((summary.extract.new, summary.extract.deleted), (1, 1));
+        assert_eq!(save_count(&third, &cache), 1);
+        fs::remove_file(root.join("c.c")).unwrap();
+        let summary = third.refresh(Some(&cache), &tracker);
+        assert_eq!((summary.extract.new, summary.extract.deleted), (0, 1));
+        assert_eq!(save_count(&third, &cache), 1);
+
+        let (fourth, summary) = load();
+        assert_eq!(summary.changes(), 0);
+        let texts: Vec<String> = fourth
+            .statements()
+            .map(|stmt| stmt.text.clone())
+            .sorted()
+            .collect();
+        assert_eq!(texts, ["\"alpha %d\\n\"", "\"bravo again %d\\n\""]);
+        assert_eq!(text_of(&fourth, &alpha), text_of(&first, &alpha));
+    }
+
+    /// Two processes that add a file at the same time can give their files the same ID.  The
+    /// one loaded second gets a new ID, so the statements of both are kept apart, and the ID
+    /// of the first is still valid.
+    #[test]
+    fn test_cache_id_collision() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("src");
+        write_c_file(&root, "a.c", "alpha");
+        let cache = Cache {
+            location: temp_dir.path().join("cache"),
+        };
+        let tracker = ProgressTracker::new();
+        let load = || {
+            let mut matcher = LogMatcher::new();
+            matcher.add_root(&root).unwrap();
+            assert!(matcher
+                .refresh(Some(&cache), &tracker)
+                .cache_errors
+                .is_empty());
+            matcher
+        };
+        let first = load();
+        first.cache_to(&cache, &tracker).unwrap();
+
+        let mut one = load();
+        let mut two = load();
+        // Each process sees only its own new file.
+        write_c_file(&root, "b.c", "bravo");
+        assert_eq!(one.refresh(Some(&cache), &tracker).extract.new, 1);
+        let moved = temp_dir.path().join("b.c");
+        fs::rename(root.join("b.c"), &moved).unwrap();
+        write_c_file(&root, "c.c", "charlie");
+        assert_eq!(two.refresh(Some(&cache), &tracker).extract.new, 1);
+        // Moving the file back keeps its modified time, so it is not changed.
+        fs::rename(&moved, root.join("b.c")).unwrap();
+        let bravo = id_of(&one, "bravo");
+        let charlie = id_of(&two, "charlie");
+        let raw_file = |id: &str| id.split('.').nth(1).unwrap().to_string();
+        assert_eq!(raw_file(&bravo), raw_file(&charlie));
+        one.cache_to(&cache, &tracker).unwrap();
+        two.cache_to(&cache, &tracker).unwrap();
+
+        let third = load();
+        assert_eq!(third.statements().count(), 3);
+        assert_eq!(text_of(&third, &bravo), text_of(&one, &bravo));
+        assert_eq!(text_of(&third, &charlie), None);
+        assert_ne!(raw_file(&id_of(&third, "charlie")), raw_file(&bravo));
+        // The file with the new ID is saved with it.
+        assert_eq!(save_count(&third, &cache), 1);
+        let fourth = load();
+        assert_eq!(save_count(&fourth, &cache), 0);
+        assert_eq!(id_of(&fourth, "charlie"), id_of(&third, "charlie"));
+    }
+
+    /// The name of a root's database has part of its base name, made safe, and a short hash,
+    /// which can be found in it again.
+    #[test]
+    fn test_cached_name() {
+        let version = cache_db::SCHEMA_VERSION;
+        let check = |path: &str, name: &str| {
+            let cached = to_cached_name(Path::new(path));
+            let hash = Cache::entry_root_hash(Path::new(&cached)).unwrap();
+            assert_eq!(hash.len(), ENTRY_HASH_DIGITS);
+            assert_eq!(cached, format!("{name}{hash}.v{version}.db"), "{path}");
+        };
+        check("/src/linux", "linux-");
+        check("/", "");
+        check("/src/main.rs", "main_rs-");
+        check("/src/my project.v1", "my_project_v1-");
+        check("/src/donn\u{e9}es", "donn_es-");
+        // Something that looks like a hash or a version in the name isn't taken for one.
+        check(
+            "/src/foo-0123456789abcdef.v3.db",
+            "foo-0123456789abcdef_v3_db-",
+        );
+        check(
+            &format!("/src/{}", "x".repeat(40)),
+            &format!("{}-", "x".repeat(32)),
+        );
+        assert_ne!(
+            to_cached_name(Path::new("/a/linux")),
+            to_cached_name(Path::new("/b/linux"))
+        );
+        for name in [
+            "linux.v2.db",
+            "linux-0123.v2.db",
+            "linux-0123456789abcdeg.v2.db",
+            "x0123456789abcdef.v2.db",
+            "0123456789abcdef.v.db",
+            "0123456789abcdef.db",
+        ] {
+            assert_eq!(Cache::entry_root_hash(Path::new(name)), None, "{name}");
+        }
+    }
+
+    /// The database of a root is named for the layout of its tables too, so a build with
+    /// another layout, like an older one in lnav, has its own and leaves this one's alone.
+    #[test]
+    fn test_cache_other_schema_left_alone() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().join("src");
+        write_c_file(&root, "a.c", "alpha");
+        let cache = Cache {
+            location: temp_dir.path().join("cache"),
+        };
+        let entry_path = cache.entry_path(&root);
+        let name = entry_path.file_name().unwrap().to_str().unwrap();
+        let suffix = format!(".v{}.db", cache_db::SCHEMA_VERSION);
+        assert!(name.ends_with(&suffix), "{name}");
+        let other_path =
+            entry_path.with_file_name(name.replace(&suffix, &format!(".v{}.db", 1000)));
+        fs::create_dir_all(&cache.location).unwrap();
+        fs::write(&other_path, "another layout").unwrap();
+
+        let tracker = ProgressTracker::new();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(&root).unwrap();
+        assert!(matcher
+            .refresh(Some(&cache), &tracker)
+            .cache_errors
+            .is_empty());
+        matcher.cache_to(&cache, &tracker).unwrap();
+        assert!(entry_path.exists());
+        assert_eq!(fs::read_to_string(&other_path).unwrap(), "another layout");
+    }
+
     #[test]
     fn test_first_cache_lookup_preserves_scanned_root() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -5786,18 +6233,11 @@ void report(const char *first, const char *second) {
             ]
         );
 
-        // Loading reports the size of the cache file.
-        let cache_size: u64 = fs::read_dir(&cache.location)
-            .unwrap()
-            .map(|entry| entry.unwrap().metadata().unwrap().len())
-            .sum();
+        // Loading reports the number of files in the cache.
         let mut matcher = LogMatcher::new();
         matcher.add_root(&root).unwrap();
         assert!(matcher.load_from_cache(&cache, &tracker).is_empty());
-        assert_eq!(
-            work_totals(&listener),
-            vec![(cache_size, "bytes".to_string())]
-        );
+        assert_eq!(work_totals(&listener), vec![(3, "files".to_string())]);
 
         // Only the changed file is counted when extracting.
         let caller_path = root.join("com/example/cc/Caller.java");
@@ -10857,21 +11297,7 @@ void dissect(void) {
 "#,
             ),
         ];
-        let mut tree = SourceTree {
-            tree: SourceHierTree::from(Path::new("in-mem")),
-            files_with_statements: HashMap::new(),
-            file_name_to_sources: HashMap::new(),
-            found_files: FileIndex::default(),
-            log_prefilter: OnceLock::new(),
-            fallback_prefilter: OnceLock::new(),
-            find_prefilter: OnceLock::new(),
-            line_cache: RwLock::default(),
-            files_by_name: RwLock::default(),
-            learned_prefixes: RwLock::default(),
-            log_calls: BTreeMap::new(),
-            languages: BTreeSet::new(),
-            skip_cache_load: false,
-        };
+        let mut tree = SourceTree::new(SourceHierTree::from(Path::new("in-mem")));
         for sif in extract_logging(&codes, &ProgressTracker::new()) {
             tree.files_with_statements.insert(sif.id, sif);
         }
@@ -11720,21 +12146,7 @@ int main(int argc, char *argv[]) {
 }
 "#,
         );
-        let mut tree = SourceTree {
-            tree: SourceHierTree::from(Path::new("in-mem")),
-            files_with_statements: HashMap::new(),
-            file_name_to_sources: HashMap::new(),
-            found_files: FileIndex::default(),
-            log_prefilter: OnceLock::new(),
-            fallback_prefilter: OnceLock::new(),
-            find_prefilter: OnceLock::new(),
-            line_cache: RwLock::default(),
-            files_by_name: RwLock::default(),
-            learned_prefixes: RwLock::default(),
-            log_calls: BTreeMap::new(),
-            languages: BTreeSet::new(),
-            skip_cache_load: false,
-        };
+        let mut tree = SourceTree::new(SourceHierTree::from(Path::new("in-mem")));
         for sif in extract_logging(&[code], &ProgressTracker::new()) {
             tree.files_with_statements.insert(sif.id, sif);
         }
@@ -11776,21 +12188,7 @@ void f(const char *key, int value) {
 }
 "#,
         );
-        let mut tree = SourceTree {
-            tree: SourceHierTree::from(Path::new("in-mem")),
-            files_with_statements: HashMap::new(),
-            file_name_to_sources: HashMap::new(),
-            found_files: FileIndex::default(),
-            log_prefilter: OnceLock::new(),
-            fallback_prefilter: OnceLock::new(),
-            find_prefilter: OnceLock::new(),
-            line_cache: RwLock::default(),
-            files_by_name: RwLock::default(),
-            learned_prefixes: RwLock::default(),
-            log_calls: BTreeMap::new(),
-            languages: BTreeSet::new(),
-            skip_cache_load: false,
-        };
+        let mut tree = SourceTree::new(SourceHierTree::from(Path::new("in-mem")));
         for sif in extract_logging(&[code], &ProgressTracker::new()) {
             tree.files_with_statements.insert(sif.id, sif);
         }
@@ -12249,10 +12647,9 @@ java.lang.IllegalStateException: simulated failure for demo
         assert!(cached.discover_sources(&tracker).is_empty());
         cached.extract_log_statements(&tracker);
         let coll = cached.roots.values().next().unwrap();
-        assert_eq!(
-            coll.found_files.dirs,
-            [OsString::new(), OsString::from("src")]
-        );
+        let mut dirs = coll.found_files.dirs.clone();
+        dirs.sort();
+        assert_eq!(dirs, [OsString::new(), OsString::from("src")]);
         for path in [
             root.join("src/a.c"),
             root.join("src/b.txt"),

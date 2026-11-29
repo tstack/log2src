@@ -125,6 +125,38 @@ fn match_message_with_start() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Clearing a source also removes its database from a build with another layout of the tables,
+/// which this build can't read.
+#[test]
+fn cache_clear_other_schema() -> Result<(), Box<dyn std::error::Error>> {
+    let mut cmd = common_settings::CommandGuard::new("cache")?;
+    cmd.arg("update").arg("-d").arg("examples");
+    assert!(cmd.cmd.output()?.status.success());
+    let entries: Vec<_> = walkdir::WalkDir::new(cmd.home_path())
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".db"))
+        .map(|entry| entry.into_path())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    let name = entries[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(name.starts_with("examples-"), "{name}");
+    let (prefix, _) = name.rsplit_once(".v").unwrap();
+    let other = entries[0].with_file_name(format!("{prefix}.v1000.db"));
+    std::fs::write(&other, "another layout")?;
+
+    let mut clear = cmd.sibling("cache")?;
+    clear.arg("clear").arg("-d").arg("examples");
+    assert!(clear.output()?.status.success());
+    assert!(!entries[0].exists());
+    assert!(!other.exists());
+    Ok(())
+}
+
 #[test]
 fn cache_clear_nested_source() -> Result<(), Box<dyn std::error::Error>> {
     let mut cmd = common_settings::CommandGuard::new("cache")?;

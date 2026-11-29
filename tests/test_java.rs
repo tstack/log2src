@@ -182,10 +182,10 @@ fn basic_slf4j() -> Result<(), Box<dyn std::error::Error>> {
 
     assert_cmd_snapshot!(cmd.cmd);
 
-    // corrupt the cache entry header
+    // corrupt the cache database's header
     for entry in WalkDir::new(cmd.home_path()) {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with("cache.") {
+        if entry.file_name().to_string_lossy().ends_with(".db") {
             let mut buffer = Vec::new();
             {
                 let mut file = File::open(entry.path())?;
@@ -199,22 +199,27 @@ fn basic_slf4j() -> Result<(), Box<dyn std::error::Error>> {
 
     assert_cmd_snapshot!(cmd.cmd);
 
-    // corrupt the cache entry content
+    // corrupt the cache database's content, by cutting it off after the first page
     // XXX for some reason this doesn't work on windows
     for entry in WalkDir::new(cmd.home_path()) {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with("cache.") {
+        if entry.file_name().to_string_lossy().ends_with(".db") {
             let mut buffer = Vec::new();
             {
                 let mut file = File::open(entry.path())?;
                 file.read_to_end(&mut buffer)?;
             }
-            buffer.resize(buffer.len() - 50, 0);
+            buffer.truncate(4096);
             fs::write(entry.path(), &buffer)?;
         }
     }
 
     assert_cmd_snapshot!(cmd.cmd);
+
+    // The database that could not be read was made again.
+    let output = cmd.cmd.output()?;
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 
     Ok(())
 }
