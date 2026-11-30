@@ -9,20 +9,28 @@
 //! the message in pieces depends on the statements for the other pieces too, see
 //! [`StatementMatch::from_reading`].
 //!
-//! The changes are kept per file, since a file that changed gets a new ID, and so do all of its
-//! statements.  A file whose statements' levels or categories changed, which
-//! `prune_log_calls()` can do without the file changing, is counted as removed and added.
-//! Only the statements that can win a match, see [`can_win()`], are counted, so a change to a
-//! file that only has, say, `println!()`s does not change any match.
+//! A file that changed gets a new ID, and so do all of its statements, but most of them are
+//! the same as before, like after an edit somewhere else in the file.  So a changed file's
+//! statements are paired with the ones it had by their [`match_signature()`], which leaves out
+//! where they are, and a pair is a rename: a message matched to the old ID is matched to the
+//! new one now, without matching it again.  Only the statements without a pair are removed and
+//! added.  A statement that is on other lines now is "moved": where it is only matters to a
+//! message with a line number, see `line_distance()`, so only those are checked again for it.
+//! Its column, and its line, also order it after the statements that tie with it in the same
+//! file, see `compare_candidates()`, so when the pairs aren't in the same order as before, all
+//! of the file's statements are removed and added instead.  A statement whose level or
+//! category changed, which `prune_log_calls()` can do without the file changing, has another
+//! signature, so it is removed and added too.  Only the statements that can win a match, see
+//! [`can_win()`], are counted, so a change to a file that only has, say, `println!()`s does not
+//! change any match.
 
 use crate::prefilter::Prefilter;
 use crate::source_hier::SourceFileID;
 use crate::{
-    has_fallback_quality, LogMatcher, LogRef, MessageCategory, Statement, StatementId,
-    StatementMatch, StatementsInFile,
+    has_fallback_quality, match_signature, LogLevel, LogMatcher, LogRef, MessageCategory,
+    Statement, StatementId, StatementMatch, StatementsInFile,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -35,18 +43,19 @@ const MAX_STEPS: usize = 4;
 /// each step, see [`Step::from`].
 const MAX_SAME: usize = 16;
 
-/// The most statements that the kept steps can have removed and added, all together, counted
-/// by the statements in the files that changed, since the prefilter of the added ones takes
-/// memory and time, and a statement that was both counts twice.  Past this, the oldest steps
-/// are dropped, and a single scan that changed more than this, like after checking out another
-/// branch, is not kept at all, so everything is matched again, which is not much more work
-/// than checking a lot of changes anyway.
+/// The most statements that the kept steps can have removed and added, all together, since
+/// the prefilter of the added ones takes memory and time, and a statement that was both counts
+/// twice.  Renames don't count, since they don't need a prefilter.  Past this, the oldest steps
+/// are dropped, and a single scan that changed more than this is not kept at all, so
+/// everything is matched again, which is not much more work than checking a lot of changes
+/// anyway.
 const MAX_CHANGES: usize = 50_000;
 
 /// What [`StatementChanges::recheck()`] says to do with a log message.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Recheck {
-    /// The message's match, or lack of one, is still what matching it again would give.
+    /// The message's match, or lack of one, is still what matching it again would give, with
+    /// its statement's ID renamed, see [`StatementChanges::renamed()`].
     Keep,
     /// The message has to be matched again.
     Rematch,
@@ -61,17 +70,51 @@ pub(crate) fn can_win(stmt: &Statement) -> bool {
 /// its ID was given out in and the ID, like in a [`StatementId`](crate::StatementId).
 type FileKey = (u64, SourceFileID);
 
-/// What is kept about a file's statements that can win a match.
+/// What is kept about a statement that can win a match.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct FileStatements {
-    /// A hash of the ID, level and category of each of them.
-    hash: u64,
-    /// How many there are.
-    count: usize,
+struct StatementState {
+    id: StatementId,
+    /// See [`match_signature()`].  It only depends on the statement, so it is taken from the
+    /// last snapshot for a statement with the same ID, see `LogMatcher::record_changes()`.
+    content: u64,
+    level: LogLevel,
+    category: MessageCategory,
+    /// The first and last lines, and the column.
+    position: (usize, usize, usize),
 }
 
-/// The files with statements that can win a match, as of a generation.
-type Snapshot = HashMap<FileKey, FileStatements>;
+impl StatementState {
+    /// What pairs the statement with the one it was before, see the module docs.
+    fn signature(&self) -> (u64, LogLevel, MessageCategory) {
+        (self.content, self.level, self.category)
+    }
+
+    /// Where the statement is, as it orders the statements of a file that tie otherwise.
+    fn order(&self) -> (usize, usize) {
+        (self.position.0, self.position.2)
+    }
+
+    /// Whether `other`, the same statement as this one, is on other lines, see the module
+    /// docs.
+    fn moved_to(&self, other: &StatementState) -> bool {
+        (self.position.0, self.position.1) != (other.position.0, other.position.1)
+    }
+}
+
+/// The statements that can win a match in a file, in `matchable_statements()` order.
+type FileStatements = Vec<StatementState>;
+
+/// The files with statements that can win a match, as of a generation, by their root and path,
+/// which stay the same when a file changes, unlike its ID.
+type Snapshot = HashMap<(PathBuf, String), FileStatements>;
+
+/// Where a statement's ID went, see the module docs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct Renamed {
+    to: StatementId,
+    /// Whether the statement is on other lines now.
+    moved: bool,
+}
 
 /// The changes from one generation to the next.
 #[derive(Debug)]
@@ -79,10 +122,12 @@ struct Step {
     /// The generation before this step, and the ones before that whose scans changed nothing,
     /// up to [`MAX_SAME`] of them.
     from: Vec<u64>,
-    /// The files that are gone, or whose statements' levels or categories changed.
-    removed: HashSet<FileKey>,
-    /// The files that are new, or whose statements' levels or categories changed.
-    added: Vec<FileKey>,
+    /// The statements that are gone, or whose levels or categories changed.
+    removed: HashSet<StatementId>,
+    /// The statements that are new, or whose levels or categories changed.
+    added: HashSet<StatementId>,
+    /// The statements that are the same, with new IDs.
+    renamed: HashMap<StatementId, Renamed>,
     /// The statements in `removed` and `added`, see [`MAX_CHANGES`].
     changes: usize,
 }
@@ -123,16 +168,77 @@ impl Default for ChangeHistory {
 /// All of the steps since a generation.
 #[derive(Debug)]
 struct Combined {
-    removed: HashSet<FileKey>,
-    /// For each root that has any, a prefilter of the statements in the files that were added
-    /// and are still there, which can match a message, or part of one.
+    /// The statements from any generation since that are gone now.
+    removed: HashSet<StatementId>,
+    /// The statements from any generation since that have another ID now, by their ID then.
+    renamed: HashMap<StatementId, Renamed>,
+    /// For each root that has any, a prefilter of the statements that were added and are still
+    /// there, which can match a message, or part of one.
     added: Vec<(PathBuf, Prefilter)>,
+    /// Like `added`, for the statements that moved, see [`Renamed::moved`].
+    moved: Vec<(PathBuf, Prefilter)>,
 }
 
 /// Keep only the last [`MAX_SAME`] of `generations`.
 fn trim_same(generations: &mut Vec<u64>) {
     let excess = generations.len().saturating_sub(MAX_SAME);
     generations.drain(..excess);
+}
+
+/// Pair the statements a file had, `before`, with the ones it has now, `after`, by their
+/// signatures, see the module docs, and add what changed to `removed`, `added` and `renamed`.
+fn diff_file(
+    before: &[StatementState],
+    after: &[StatementState],
+    removed: &mut HashSet<StatementId>,
+    added: &mut HashSet<StatementId>,
+    renamed: &mut HashMap<StatementId, Renamed>,
+) {
+    let mut unpaired: HashMap<_, VecDeque<&StatementState>> = HashMap::new();
+    for state in before {
+        unpaired
+            .entry(state.signature())
+            .or_default()
+            .push_back(state);
+    }
+    let mut pairs = Vec::new();
+    let mut new_only = Vec::new();
+    for state in after {
+        match unpaired
+            .get_mut(&state.signature())
+            .and_then(VecDeque::pop_front)
+        {
+            Some(prev) => pairs.push((prev, state)),
+            None => new_only.push(state),
+        }
+    }
+
+    // In the order they were in, they have to be in the same order now, and tie where they
+    // tied.
+    pairs.sort_unstable_by_key(|(prev, state)| (prev.order(), state.order()));
+    let same_order = pairs.windows(2).all(|window| {
+        let ((lhs_prev, lhs), (rhs_prev, rhs)) = (window[0], window[1]);
+        lhs_prev.order().cmp(&rhs_prev.order()) == lhs.order().cmp(&rhs.order())
+    });
+    if !same_order {
+        removed.extend(before.iter().map(|state| state.id));
+        added.extend(after.iter().map(|state| state.id));
+        return;
+    }
+
+    removed.extend(unpaired.values().flatten().map(|state| state.id));
+    added.extend(new_only.iter().map(|state| state.id));
+    for (prev, state) in pairs {
+        if prev.id != state.id {
+            renamed.insert(
+                prev.id,
+                Renamed {
+                    to: state.id,
+                    moved: prev.moved_to(state),
+                },
+            );
+        }
+    }
 }
 
 impl ChangeHistory {
@@ -149,27 +255,25 @@ impl ChangeHistory {
         if from == generation {
             return;
         }
-        let mut changes = 0;
-        let removed: HashSet<FileKey> = self
-            .snapshot
-            .iter()
-            .filter(|(key, stmts)| snapshot.get(key) != Some(stmts))
-            .map(|(key, stmts)| {
-                changes += stmts.count;
-                *key
-            })
-            .collect();
-        let added: Vec<FileKey> = snapshot
-            .iter()
-            .filter(|(key, stmts)| self.snapshot.get(key) != Some(stmts))
-            .map(|(key, stmts)| {
-                changes += stmts.count;
-                *key
-            })
-            .collect();
+        let mut removed = HashSet::new();
+        let mut added = HashSet::new();
+        let mut renamed = HashMap::new();
+        for (path, before) in &self.snapshot {
+            match snapshot.get(path) {
+                Some(after) if after == before => {}
+                Some(after) => diff_file(before, after, &mut removed, &mut added, &mut renamed),
+                None => removed.extend(before.iter().map(|state| state.id)),
+            }
+        }
+        for (path, after) in &snapshot {
+            if !self.snapshot.contains_key(path) {
+                added.extend(after.iter().map(|state| state.id));
+            }
+        }
+        let changes = removed.len() + added.len();
         self.snapshot = snapshot;
         self.same_as_now.push(from);
-        if removed.is_empty() && added.is_empty() {
+        if changes == 0 && renamed.is_empty() {
             // The statements are the same as `from`'s, so the changes since it are the changes
             // since `generation`.
             trim_same(&mut self.same_as_now);
@@ -186,6 +290,7 @@ impl ChangeHistory {
             from,
             removed,
             added,
+            renamed,
             changes,
         });
         let mut total: usize = self.steps.iter().map(|step| step.changes).sum();
@@ -204,58 +309,105 @@ pub struct StatementChanges<'a> {
     combined: Arc<Combined>,
 }
 
+/// Whether `log_ref` has a line number, which the statements that moved can matter to.
+fn has_lineno(log_ref: &LogRef) -> bool {
+    log_ref
+        .details
+        .as_ref()
+        .is_some_and(|details| details.lineno.is_some())
+}
+
 impl StatementChanges<'_> {
-    /// True if no statements were added, so only the messages whose statement was removed
-    /// have to be matched again, which can be told without reading them, see
+    /// True if no statements were added, so only the messages whose statement was removed, or
+    /// moved, have to be matched again, which can be told without reading them, see
     /// [`Self::removed()`].
     pub fn nothing_added(&self) -> bool {
         self.combined.added.is_empty()
     }
 
     /// True if no statements were removed, so a message only has to be matched again if an
-    /// added statement might match it.
+    /// added statement might match it, or, for one with a line number, a moved one.
     pub fn nothing_removed(&self) -> bool {
         self.combined.removed.is_empty()
     }
 
-    /// True if nothing changed, so every message's match is still right.
+    /// True if no statement that is still there moved to other lines, so the messages with a
+    /// line number need no more checking than the others.
+    pub fn nothing_moved(&self) -> bool {
+        self.combined.moved.is_empty()
+    }
+
+    /// True if nothing changed, so every message's match is still right, though some of the
+    /// statements may have been renamed, see [`Self::renamed()`].
     pub fn is_empty(&self) -> bool {
-        self.nothing_added() && self.nothing_removed()
+        self.nothing_added() && self.nothing_removed() && self.nothing_moved()
+    }
+
+    /// The ID now of the statement that had `id`, if that is another one, so a message that
+    /// was matched to it and is kept, see [`Self::recheck()`], is matched to that one.
+    pub fn renamed(&self, id: StatementId) -> Option<StatementId> {
+        self.combined.renamed.get(&id).map(|renamed| renamed.to)
+    }
+
+    /// The renames, see [`Self::renamed()`], as the ID before and the ID now.
+    pub fn renames(&self) -> impl Iterator<Item = (StatementId, StatementId)> + '_ {
+        self.combined
+            .renamed
+            .iter()
+            .map(|(id, renamed)| (*id, renamed.to))
     }
 
     /// True if a message whose match was `previous`, or nothing, has to be matched again
-    /// because of the statements that were removed.  When [`Self::nothing_added()`], that is
-    /// all that has to be checked, so the message does not have to be read.
-    pub fn removed(&self, previous: Option<&PreviousMatch>) -> bool {
-        let removed = &self.combined.removed;
+    /// because of the statements that were removed, or, if it has a line number, `lineno`, the
+    /// ones that moved.  When [`Self::nothing_added()`], and the message has no line number or
+    /// [`Self::nothing_moved()`], that is all that has to be checked, so the message does not
+    /// have to be read.
+    pub fn removed(&self, previous: Option<&PreviousMatch>, lineno: bool) -> bool {
+        let combined = &self.combined;
         previous.is_some_and(|previous| {
-            removed.contains(&(previous.id.epoch, previous.id.file))
-                || (previous.from_reading && !removed.is_empty())
+            let moved = lineno
+                && combined
+                    .renamed
+                    .get(&previous.id)
+                    .is_some_and(|renamed| renamed.moved);
+            combined.removed.contains(&previous.id)
+                || moved
+                || (previous.from_reading
+                    && (!combined.removed.is_empty() || (lineno && !combined.moved.is_empty())))
         })
     }
 
     /// Check if a log message that was matched to `previous`, or to nothing, with the same
     /// `fallback`, see [`LogMatchOptions::fallback`](crate::LogMatchOptions::fallback), has to
     /// be matched again: its statement was removed, see [`Self::removed()`], or a statement
-    /// that was added has its key literal in the message, so it might match all or part of it.
-    /// That is checked with a prefilter of only the added statements, which is much faster than
-    /// matching the message.
+    /// that was added, or for a message with a line number, one that moved, has its key literal
+    /// in the message, so it might match all or part of it.  That is checked with a prefilter
+    /// of only those statements, which is much faster than matching the message.
     pub fn recheck(
         &self,
         log_ref: &LogRef,
         fallback: bool,
         previous: Option<&PreviousMatch>,
     ) -> Recheck {
-        if self.removed(previous) || self.might_match_added(log_ref, fallback) {
+        let lineno = has_lineno(log_ref);
+        if self.removed(previous, lineno)
+            || self.might_match(&self.combined.added, log_ref, fallback)
+            || (lineno && self.might_match(&self.combined.moved, log_ref, fallback))
+        {
             Recheck::Rematch
         } else {
             Recheck::Keep
         }
     }
 
-    fn might_match_added(&self, log_ref: &LogRef, fallback: bool) -> bool {
+    fn might_match(
+        &self,
+        prefilters: &[(PathBuf, Prefilter)],
+        log_ref: &LogRef,
+        fallback: bool,
+    ) -> bool {
         let body = log_ref.body();
-        self.combined.added.iter().any(|(root, prefilter)| {
+        prefilters.iter().any(|(root, prefilter)| {
             let Some(tree) = self.matcher.roots.get(root) else {
                 return false;
             };
@@ -305,6 +457,44 @@ impl From<&StatementMatch> for PreviousMatch {
     }
 }
 
+/// The steps, oldest first, combined: see [`Combined`].  The prefilters are left to the caller.
+fn combine<'a>(
+    steps: impl Iterator<Item = &'a Step>,
+) -> (
+    HashSet<StatementId>,
+    HashMap<StatementId, Renamed>,
+    HashSet<StatementId>,
+) {
+    let mut removed = HashSet::new();
+    let mut renamed: HashMap<StatementId, Renamed> = HashMap::new();
+    let mut added: HashSet<StatementId> = HashSet::new();
+    for step in steps {
+        // Where the IDs from before went in this step.
+        renamed.retain(|id, renamed| {
+            if step.removed.contains(&renamed.to) {
+                removed.insert(*id);
+                return false;
+            }
+            if let Some(next) = step.renamed.get(&renamed.to) {
+                renamed.to = next.to;
+                renamed.moved |= next.moved;
+            }
+            true
+        });
+        for (id, next) in &step.renamed {
+            renamed.entry(*id).or_insert(*next);
+        }
+        removed.extend(step.removed.iter().copied());
+        added = added
+            .into_iter()
+            .filter(|id| !step.removed.contains(id))
+            .map(|id| step.renamed.get(&id).map_or(id, |next| next.to))
+            .collect();
+        added.extend(step.added.iter().copied());
+    }
+    (removed, renamed, added)
+}
+
 impl LogMatcher {
     /// The changes to the statements since `generation`, a [`Self::generation()`] as of the end
     /// of an earlier [`Self::refresh()`], or `None` if that is too long ago, or was not the end
@@ -334,16 +524,17 @@ impl LogMatcher {
                 .iter()
                 .position(|step| step.from.contains(&generation))?
         };
-        let steps = history.steps.range(start..);
-        let mut removed = HashSet::new();
-        let mut added = HashSet::new();
-        for step in steps {
-            removed.extend(step.removed.iter().copied());
-            added.extend(step.added.iter().copied());
-        }
+        let (removed, renamed, added) = combine(history.steps.range(start..));
+        let moved: HashSet<StatementId> = renamed
+            .values()
+            .filter(|renamed| renamed.moved)
+            .map(|renamed| renamed.to)
+            .collect();
         let combined = Arc::new(Combined {
+            added: self.prefilters(&added),
+            moved: self.prefilters(&moved),
             removed,
-            added: self.added_prefilters(&added),
+            renamed,
         });
         history
             .combined
@@ -366,29 +557,46 @@ impl LogMatcher {
             })
     }
 
-    /// For each root with any of the `added` files that are still there, a prefilter of their
-    /// statements that can match a message, or part of one.  An added file that is gone was
-    /// removed again since, so it does not matter.
-    fn added_prefilters(&self, added: &HashSet<FileKey>) -> Vec<(PathBuf, Prefilter)> {
+    /// For each root with any of the statements in `ids` that are still there and can win a
+    /// match, a prefilter of them.  One that is gone was removed again since, so it does not
+    /// matter.
+    fn prefilters(&self, ids: &HashSet<StatementId>) -> Vec<(PathBuf, Prefilter)> {
+        let mut by_file: HashMap<FileKey, Vec<StatementId>> = HashMap::new();
+        for id in ids {
+            by_file.entry((id.epoch, id.file)).or_default().push(*id);
+        }
         self.roots
             .iter()
             .filter_map(|(root, tree)| {
-                let files: Vec<&StatementsInFile> = added
+                let mut keep = HashSet::new();
+                let files: Vec<&StatementsInFile> = by_file
                     .iter()
-                    .filter_map(|(epoch, file)| {
-                        tree.files_with_statements
+                    .filter_map(|((epoch, file), ids)| {
+                        let sif = tree
+                            .files_with_statements
                             .get(file)
-                            .filter(|sif| sif.epoch == *epoch)
-                    })
-                    .filter(|sif| {
-                        sif.matchable_statements()
-                            .any(|src_ref| can_win(src_ref.stmt))
+                            .filter(|sif| sif.epoch == *epoch)?;
+                        let before = keep.len();
+                        for id in ids {
+                            let Some(index) = sif.index_for(id.kind, id.slot) else {
+                                continue;
+                            };
+                            if sif
+                                .statement(index)
+                                .is_some_and(|src_ref| can_win(src_ref.stmt))
+                            {
+                                keep.insert((sif.id, index));
+                            }
+                        }
+                        (keep.len() > before).then_some(sif)
                     })
                     .collect();
                 if files.is_empty() {
                     return None;
                 }
-                Some((root.clone(), Prefilter::new(files.into_iter(), can_win)))
+                let prefilter =
+                    Prefilter::new_with(files.into_iter(), |sid, _| keep.contains(&sid));
+                Some((root.clone(), prefilter))
             })
             .collect()
     }
@@ -406,30 +614,55 @@ impl LogMatcher {
                 .clear();
             return;
         }
+        let previous = &self.history.snapshot;
         let snapshot = self
             .roots
-            .values()
-            .flat_map(|tree| tree.files_with_statements.values())
-            .filter_map(|sif| {
-                let mut hasher = DefaultHasher::new();
-                let mut count = 0;
-                for (index, src_ref) in sif.matchable_statements().enumerate() {
-                    if !can_win(src_ref.stmt) {
-                        continue;
-                    }
-                    let Some(key) = sif.key_at(index) else {
-                        continue;
-                    };
-                    (key, src_ref.level, src_ref.category).hash(&mut hasher);
-                    count += 1;
-                }
-                (count > 0).then(|| {
-                    let stmts = FileStatements {
-                        hash: hasher.finish(),
-                        count,
-                    };
-                    ((sif.epoch, sif.id), stmts)
-                })
+            .iter()
+            .flat_map(|(root, tree)| {
+                tree.files_with_statements
+                    .values()
+                    .map(move |sif| (root, sif))
+            })
+            .filter_map(|(root, sif)| {
+                let key = (root.clone(), sif.path.clone());
+                // The file's statements as of the last snapshot, in the same order if it did
+                // not change, so their signatures do not have to be computed again.
+                let before = previous.get(&key).map_or(&[][..], Vec::as_slice);
+                let mut ids = HashSet::new();
+                let stmts: FileStatements = sif
+                    .matchable_statements()
+                    .enumerate()
+                    .filter(|(_, src_ref)| can_win(src_ref.stmt))
+                    .filter_map(|(index, src_ref)| {
+                        let (kind, slot) = sif.key_at(index)?;
+                        let id = StatementId {
+                            epoch: sif.epoch,
+                            file: sif.id,
+                            kind,
+                            slot,
+                        };
+                        // Two resolved or derived statements with the same key are one, see
+                        // `index_for()`.
+                        if !ids.insert(id) {
+                            return None;
+                        }
+                        let content = before
+                            .get(ids.len() - 1)
+                            .filter(|state| state.id == id)
+                            .map_or_else(
+                                || match_signature(kind, src_ref.stmt),
+                                |state| state.content,
+                            );
+                        Some(StatementState {
+                            id,
+                            content,
+                            level: src_ref.level,
+                            category: src_ref.category,
+                            position: (src_ref.line_no, src_ref.end_line_no, src_ref.column),
+                        })
+                    })
+                    .collect();
+                (!stmts.is_empty()).then_some((key, stmts))
             })
             .collect();
         self.history.record(self.generation, snapshot);
@@ -486,7 +719,13 @@ mod tests {
                 let previous = before.as_ref().map(PreviousMatch::from);
                 let recheck = changes.recheck(&log_ref, false, previous.as_ref());
                 if recheck == Recheck::Keep {
-                    assert_eq!(before, after, "{msg:?} was kept");
+                    let renamed = before.map(|mut found| {
+                        if let Some(id) = changes.renamed(found.id) {
+                            found.id = id;
+                        }
+                        found
+                    });
+                    assert_eq!(&renamed, after, "{msg:?} was kept");
                 }
                 recheck
             })
@@ -529,7 +768,8 @@ mod tests {
         assert_eq!(scan(&mut matcher), first);
         assert!(matcher.changes_since(first).unwrap().is_empty());
 
-        // A new statement in a changed file: the file's other statements get new IDs.
+        // A new statement in a changed file: the file's other statements get new IDs, but
+        // they are the same statements, so their messages are kept.
         write(
             root,
             "b.rs",
@@ -540,9 +780,12 @@ mod tests {
         assert_ne!(second, first);
         let changes = matcher.changes_since(first).unwrap();
         assert!(!changes.nothing_added());
+        assert!(changes.nothing_removed());
+        assert!(changes.nothing_moved());
+        assert_eq!(changes.renames().count(), 1);
         assert_eq!(
             recheck_all(&matcher, first, &at_first),
-            [Keep, Keep, Keep, Rematch, Rematch, Rematch, Keep]
+            [Keep, Keep, Keep, Keep, Keep, Rematch, Keep]
         );
         let at_second = match_all(&matcher);
         assert!(at_second[5].is_some());
@@ -557,7 +800,7 @@ mod tests {
         // From two scans back, the changes of both are rechecked.
         assert_eq!(
             recheck_all(&matcher, first, &at_first),
-            [Keep, Keep, Keep, Rematch, Rematch, Rematch, Rematch]
+            [Keep, Keep, Keep, Keep, Keep, Rematch, Rematch]
         );
         let at_third = match_all(&matcher);
 
@@ -569,13 +812,188 @@ mod tests {
         assert!(changes.nothing_added());
         let removed: Vec<bool> = at_third
             .iter()
-            .map(|found| changes.removed(found.map(|found| PreviousMatch::from(&found)).as_ref()))
+            .map(|found| {
+                changes.removed(
+                    found.map(|found| PreviousMatch::from(&found)).as_ref(),
+                    false,
+                )
+            })
             .collect();
         assert_eq!(removed, [true, true, true, false, true, false, false]);
         assert_eq!(
             recheck_all(&matcher, third, &at_third),
             [Rematch, Rematch, Rematch, Keep, Rematch, Keep, Keep]
         );
+    }
+
+    /// The messages, with a line number, matched to the statements now.
+    fn match_with_lineno(matcher: &LogMatcher, lineno: usize) -> Vec<Option<StatementMatch>> {
+        MESSAGES
+            .iter()
+            .map(|msg| {
+                let log_ref = LogRefBuilder::new()
+                    .with_lineno(Some(lineno))
+                    .with_body(Some(msg))
+                    .build(msg);
+                matcher.match_statement(&log_ref, false)
+            })
+            .collect()
+    }
+
+    const A_RS: &str = "fn f() {\n    \
+                        info!(\"starting worker {}\", n);\n    \
+                        info!(\"stopped worker {} after {} tasks\", n, t);\n}\n";
+
+    /// An edit that leaves the statements where they were, like a newline at the end of the
+    /// file, only renames them.
+    #[test]
+    fn test_edit_without_statement_changes() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        fs::write(root.join("a.rs"), A_RS).unwrap();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(root).unwrap();
+        let first = scan(&mut matcher);
+        let at_first = match_all(&matcher);
+        let with_lineno = match_with_lineno(&matcher, 2);
+
+        fs::write(root.join("a.rs"), format!("{A_RS}\n")).unwrap();
+        let second = scan(&mut matcher);
+        assert_ne!(second, first);
+        let changes = matcher.changes_since(first).unwrap();
+        assert!(changes.is_empty());
+        assert_eq!(changes.renames().count(), 2);
+        assert_eq!(recheck_all(&matcher, first, &at_first), [Recheck::Keep; 7]);
+        // Messages with a line number are kept too, since nothing moved.
+        for (msg, before) in MESSAGES.iter().zip(&with_lineno) {
+            let log_ref = LogRefBuilder::new()
+                .with_lineno(Some(2))
+                .with_body(Some(msg))
+                .build(msg);
+            let previous = before.as_ref().map(PreviousMatch::from);
+            assert_eq!(
+                changes.recheck(&log_ref, false, previous.as_ref()),
+                Recheck::Keep,
+                "{msg:?}"
+            );
+        }
+    }
+
+    /// Statements on other lines now only matter to the messages with a line number.
+    #[test]
+    fn test_moved_statements() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        fs::write(root.join("a.rs"), A_RS).unwrap();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(root).unwrap();
+        let first = scan(&mut matcher);
+        let at_first = match_all(&matcher);
+        let with_lineno = match_with_lineno(&matcher, 2);
+
+        fs::write(root.join("a.rs"), format!("// a comment\n{A_RS}")).unwrap();
+        scan(&mut matcher);
+        let changes = matcher.changes_since(first).unwrap();
+        assert!(changes.nothing_added());
+        assert!(changes.nothing_removed());
+        assert!(!changes.nothing_moved());
+        assert!(!changes.is_empty());
+        assert_eq!(recheck_all(&matcher, first, &at_first), [Recheck::Keep; 7]);
+        let previous = with_lineno[0].as_ref().map(PreviousMatch::from);
+        assert!(previous.is_some());
+        assert!(!changes.removed(previous.as_ref(), false));
+        assert!(changes.removed(previous.as_ref(), true));
+        let log_ref = LogRefBuilder::new()
+            .with_lineno(Some(2))
+            .with_body(Some(MESSAGES[0]))
+            .build(MESSAGES[0]);
+        assert_eq!(
+            changes.recheck(&log_ref, false, previous.as_ref()),
+            Recheck::Rematch
+        );
+        // A message with a moved statement's key literal might be matched by it now.
+        let log_ref = LogRefBuilder::new()
+            .with_lineno(Some(2))
+            .with_body(Some(MESSAGES[0]))
+            .build(MESSAGES[0]);
+        assert_eq!(changes.recheck(&log_ref, false, None), Recheck::Rematch);
+        let log_ref = LogRefBuilder::new()
+            .with_lineno(Some(2))
+            .with_body(Some(MESSAGES[5]))
+            .build(MESSAGES[5]);
+        assert_eq!(changes.recheck(&log_ref, false, None), Recheck::Keep);
+    }
+
+    /// Statements that are in another order now are removed and added, since the order breaks
+    /// ties between them.
+    #[test]
+    fn test_reordered_statements() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        fs::write(root.join("a.rs"), A_RS).unwrap();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(root).unwrap();
+        let first = scan(&mut matcher);
+        let at_first = match_all(&matcher);
+
+        write(
+            root,
+            "a.rs",
+            "    info!(\"stopped worker {} after {} tasks\", n, t);\n    \
+             info!(\"starting worker {}\", n);\n",
+        );
+        scan(&mut matcher);
+        let changes = matcher.changes_since(first).unwrap();
+        assert!(!changes.nothing_added());
+        assert!(!changes.nothing_removed());
+        assert_eq!(changes.renames().count(), 0);
+        let removed: Vec<bool> = at_first
+            .iter()
+            .map(|found| {
+                changes.removed(
+                    found.map(|found| PreviousMatch::from(&found)).as_ref(),
+                    false,
+                )
+            })
+            .collect();
+        assert_eq!(removed, [true, true, false, false, false, false, false]);
+    }
+
+    /// The renames of several scans are followed to the IDs now, from any of the IDs on the
+    /// way.
+    #[test]
+    fn test_renames_over_several_scans() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        fs::write(root.join("a.rs"), A_RS).unwrap();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(root).unwrap();
+        let first = scan(&mut matcher);
+        let id_first = match_all(&matcher)[0].unwrap().id;
+
+        fs::write(root.join("a.rs"), format!("{A_RS}\n")).unwrap();
+        let second = scan(&mut matcher);
+        let id_second = match_all(&matcher)[0].unwrap().id;
+        assert_ne!(id_first, id_second);
+
+        fs::write(root.join("a.rs"), format!("// a comment\n{A_RS}\n")).unwrap();
+        scan(&mut matcher);
+        let id_now = match_all(&matcher)[0].unwrap().id;
+        assert_ne!(id_second, id_now);
+
+        let changes = matcher.changes_since(first).unwrap();
+        assert_eq!(changes.renamed(id_first), Some(id_now));
+        assert_eq!(changes.renamed(id_second), Some(id_now));
+        assert!(changes.nothing_removed());
+        let previous = PreviousMatch {
+            id: id_first,
+            from_reading: false,
+        };
+        assert!(changes.removed(Some(&previous), true));
+        // Since the second scan, the statements only moved.
+        let changes = matcher.changes_since(second).unwrap();
+        assert_eq!(changes.renamed(id_second), Some(id_now));
+        assert!(changes.nothing_added());
     }
 
     /// A change to statements that can't win a match changes nothing.

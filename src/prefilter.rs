@@ -40,6 +40,14 @@ impl Prefilter {
         files: impl Iterator<Item = &'a StatementsInFile>,
         keep: impl Fn(&Statement) -> bool,
     ) -> Self {
+        Self::new_with(files, |_, stmt| keep(stmt))
+    }
+
+    /// Like [`Self::new()`], where `keep` is also given each statement's [`StatementID`].
+    pub(crate) fn new_with<'a>(
+        files: impl Iterator<Item = &'a StatementsInFile>,
+        keep: impl Fn(StatementID, &Statement) -> bool,
+    ) -> Self {
         let mut files: Vec<&StatementsInFile> = files.collect();
         files.sort_unstable_by(|lhs, rhs| lhs.path.cmp(&rhs.path));
         let ranks = files
@@ -54,13 +62,15 @@ impl Prefilter {
         let mut always = Vec::new();
 
         // Parsing the patterns is most of the work for a big tree, so it is done in parallel.
+        let keep = &keep;
         let keyed: Vec<(StatementID, Option<Vec<u8>>)> = files
             .iter()
             .flat_map(|sif| {
+                let file_id = sif.id;
                 sif.matchable_statements()
                     .enumerate()
-                    .filter(|(_, stmt)| keep(stmt))
-                    .map(move |(index, stmt)| ((sif.id, index), stmt))
+                    .map(move |(index, stmt)| ((file_id, index), stmt))
+                    .filter(move |(sid, stmt)| keep(*sid, stmt))
             })
             .collect::<Vec<_>>()
             .into_par_iter()

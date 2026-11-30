@@ -2303,6 +2303,29 @@ fn content_key(stmt: &Statement) -> u64 {
     u64::from_le_bytes(digest[..8].try_into().unwrap())
 }
 
+/// The same for two statements of a kind that match the same log messages, and get the same
+/// values out of them, as long as their positions in the source, levels and categories don't
+/// matter, see [`statement_changes`].  Unlike [`content_key()`], it leaves out where the
+/// statement is, so a statement keeps it when an edit moves it to another line.  The level and
+/// category are left out too, since `prune_log_calls()` can change them without the statement
+/// getting another ID, so the signature of a statement with the same ID stays the same.
+pub(crate) fn match_signature(kind: StatementKind, stmt: &Statement) -> u64 {
+    let identity = (
+        kind.as_char(),
+        &stmt.text,
+        &stmt.segments,
+        &stmt.choices,
+        &stmt.kinds,
+        (&stmt.args, &stmt.arg_kinds, &stmt.vars, &stmt.var_kinds),
+        stmt.quality,
+    );
+    let bytes = bincode::serde::encode_to_vec(identity, bincode::config::standard())
+        .expect("statement identity can be encoded");
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(&bytes, &mut hasher);
+    std::hash::Hasher::finish(&hasher)
+}
+
 /// `<epoch>.<file>.<kind><slot>`, the numbers in hex, like `9f3c0a6b2e417d58.2a.l3`.
 impl std::fmt::Display for StatementId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
