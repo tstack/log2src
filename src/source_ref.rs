@@ -904,6 +904,12 @@ impl Statement {
     /// Create a statement for a Java log call whose message is the given constant value.  The
     /// location is the call site, not where the constant is defined.
     pub(crate) fn from_message_ref(message_ref: &MessageRef, value: &str) -> Option<Statement> {
+        let (text, printf_args) = if message_ref.printf {
+            let (pattern, args) = source_query::printf_to_placeholders(value);
+            (Cow::Owned(pattern), Some(args))
+        } else {
+            (Cow::Borrowed(value), None)
+        };
         let MessageMatcher {
             matcher: _,
             args,
@@ -911,8 +917,15 @@ impl Statement {
             kinds,
             segments,
             plain: _,
-        } = build_matcher(false, value, SourceLanguage::Java)?;
-        Some(Statement {
+        } = build_matcher(false, &text, SourceLanguage::Java)?;
+        let (args, arg_kinds) = match printf_args {
+            Some(printf_args) => printf_args.into_iter().unzip(),
+            None => {
+                let arg_kinds = vec![ValueKind::Any; args.len()];
+                (args, arg_kinds)
+            }
+        };
+        let mut src_ref = Statement {
             line_no: message_ref.line_no,
             end_line_no: message_ref.end_line_no,
             column: message_ref.column,
@@ -926,7 +939,7 @@ impl Statement {
             category_from_use: false,
             call_name: message_ref.call_name.clone(),
             quality,
-            arg_kinds: vec![ValueKind::Any; args.len()],
+            arg_kinds,
             args,
             vars: message_ref.vars.clone(),
             var_kinds: message_ref.var_kinds.clone(),
@@ -940,7 +953,16 @@ impl Statement {
             continuations: vec![],
             lazy: LazyMatchers::default(),
             concat: vec![],
-        })
+        };
+        if message_ref.printf {
+            // A printf-style call is only logging if it is passed to a logger, like
+            // `log.info(String.format(FORMAT, x))`, and not `System.out.printf(FORMAT, x)`.
+            src_ref.category = MessageCategory::classify(&src_ref, SourceLanguage::Java);
+            if src_ref.category != MessageCategory::Log {
+                src_ref.level = LogLevel::Unknown;
+            }
+        }
+        Some(src_ref)
     }
 
     /// Fill in `choices` from the choices of the arguments, once they are all known, and

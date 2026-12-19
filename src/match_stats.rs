@@ -75,6 +75,7 @@ struct Stats {
     matched_direct: Counter,
     matched_learned: Counter,
     matched_explained: Counter,
+    matched_header: Counter,
     unmatched: Counter,
 
     line_cache: Phase,
@@ -88,6 +89,7 @@ struct Stats {
     explain: Phase,
     explain_candidates: Counter,
     explain_skipped: Counter,
+    header: Phase,
     variables: Phase,
 
     slowest: Mutex<Option<(u64, String)>>,
@@ -104,6 +106,8 @@ pub(crate) enum Outcome {
     Learned,
     /// The message was explained by looking for the statement that produced most of it.
     Explained,
+    /// A statement wrote the header of the message as well as its body.
+    Header,
     Unmatched,
 }
 
@@ -114,6 +118,7 @@ pub(crate) enum Step {
     Prefilter,
     Learned,
     Explain,
+    Header,
     Variables,
 }
 
@@ -123,6 +128,7 @@ fn phase(step: Step) -> &'static Phase {
         Step::Prefilter => &STATS.prefilter,
         Step::Learned => &STATS.learned,
         Step::Explain => &STATS.explain,
+        Step::Header => &STATS.header,
         Step::Variables => &STATS.variables,
     }
 }
@@ -150,6 +156,7 @@ pub(crate) fn record_message(start: Instant, outcome: Outcome, body: &str) {
         Outcome::Direct => STATS.matched_direct.add(1),
         Outcome::Learned => STATS.matched_learned.add(1),
         Outcome::Explained => STATS.matched_explained.add(1),
+        Outcome::Header => STATS.matched_header.add(1),
         Outcome::Unmatched => STATS.unmatched.add(1),
     }
     // Only take the lock for a new maximum, which is rare after the first few messages.
@@ -228,6 +235,8 @@ pub struct MatchStats {
     pub matched_learned: u64,
     /// Messages matched by looking for the statement that produced most of them, the slow way.
     pub matched_explained: u64,
+    /// Messages matched by a statement that wrote their header as well as their body.
+    pub matched_header: u64,
     pub unmatched: u64,
     /// Lookups in the cache of the statements that matched a file name and line number, per
     /// source root.
@@ -251,6 +260,9 @@ pub struct MatchStats {
     pub explain_candidates: u64,
     /// Tries that stopped after the prefilter, since no other statement was in the message.
     pub explain_skipped: u64,
+    /// Tries at finding a statement that wrote the header of a message along with its body,
+    /// which happen for every message with a header.
+    pub header: PhaseStats,
     /// Extractions of the values of the variables from a matched message.
     pub variables: PhaseStats,
     /// The slowest message, cut short, and the time it took.
@@ -274,6 +286,7 @@ fn snapshot(take: bool) -> MatchStats {
         matched_direct: read(&STATS.matched_direct),
         matched_learned: read(&STATS.matched_learned),
         matched_explained: read(&STATS.matched_explained),
+        matched_header: read(&STATS.matched_header),
         unmatched: read(&STATS.unmatched),
         line_cache: STATS.line_cache.snapshot(take),
         line_cache_hits: read(&STATS.line_cache_hits),
@@ -286,6 +299,7 @@ fn snapshot(take: bool) -> MatchStats {
         explain: STATS.explain.snapshot(take),
         explain_candidates: read(&STATS.explain_candidates),
         explain_skipped: read(&STATS.explain_skipped),
+        header: STATS.header.snapshot(take),
         variables: STATS.variables.snapshot(take),
         slowest,
     }
@@ -336,13 +350,15 @@ impl fmt::Display for MatchStats {
         writeln!(
             f,
             "  outcomes: direct {} ({:.1}%), learned prefix {} ({:.1}%), explained {} ({:.1}%), \
-             unmatched {} ({:.1}%)",
+             header {} ({:.1}%), unmatched {} ({:.1}%)",
             self.matched_direct,
             percent(self.matched_direct, total),
             self.matched_learned,
             percent(self.matched_learned, total),
             self.matched_explained,
             percent(self.matched_explained, total),
+            self.matched_header,
+            percent(self.matched_header, total),
             self.unmatched,
             percent(self.unmatched, total),
         )?;
@@ -391,6 +407,13 @@ impl fmt::Display for MatchStats {
             share(&self.explain),
             self.explain.average(),
             average(self.explain_candidates, self.explain.calls),
+        )?;
+        writeln!(
+            f,
+            "  header: {} tries, {:.3?} ({:.1}%)",
+            self.header.calls,
+            self.header.duration(),
+            share(&self.header),
         )?;
         write!(
             f,

@@ -406,16 +406,23 @@ impl StatementChanges<'_> {
         log_ref: &LogRef,
         fallback: bool,
     ) -> bool {
-        let body = log_ref.body();
+        // A statement that wrote the header too, see `header_reading()`, has its key literal in
+        // the header and the body, and it is used without `fallback`.
+        let header = log_ref.header_and_body();
+        let text = header.map_or(log_ref.body(), |(text, _)| text);
         prefilters.iter().any(|(root, prefilter)| {
             let Some(tree) = self.matcher.roots.get(root) else {
                 return false;
             };
             // The same statements that matching the message, or explaining it, would use, see
             // `LogMatcher::explain_log_body()`.
-            tree.prefiltered_candidates(prefilter, log_ref, body)
+            tree.prefiltered_candidates(prefilter, log_ref, text)
                 .iter()
-                .any(|(_, src_ref)| fallback || src_ref.category != MessageCategory::Other)
+                .any(|(_, src_ref)| {
+                    fallback
+                        || src_ref.category != MessageCategory::Other
+                        || (header.is_some() && crate::is_header_candidate(src_ref.stmt))
+                })
         })
     }
 }
@@ -824,6 +831,57 @@ mod tests {
             recheck_all(&matcher, third, &at_third),
             [Rematch, Rematch, Rematch, Keep, Rematch, Keep, Keep]
         );
+    }
+
+    /// A statement that wrote the header of a message, see `header_reading()`, is not a logging
+    /// call, so the messages it could match are rematched when it is added, and kept when the
+    /// header is not its.
+    #[test]
+    fn test_recheck_header() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        write(root, "a.rs", "    info!(\"{}: {}\", a, b);\n");
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(root).unwrap();
+        let first = scan(&mut matcher);
+        let lines = [
+            "2026-12-18T23:35:56Z:INFO:pool ready in 3ms: ok",
+            "2026-12-18T23:35:56Z:INFO:other: thing",
+        ];
+        let log_ref = |line: &'static str| {
+            let body_start = line.find(":INFO:").unwrap() + ":INFO:".len();
+            LogRefBuilder::new()
+                .with_level(Some("INFO"))
+                .with_header(Some(&line[..body_start]))
+                .with_body(Some(&line[body_start..]))
+                .build(line)
+        };
+        let before: Vec<Option<StatementMatch>> = lines
+            .iter()
+            .map(|line| matcher.match_statement(&log_ref(line), false))
+            .collect();
+        assert!(before
+            .iter()
+            .all(|found| found.is_some_and(|found| !found.header)));
+
+        write(
+            root,
+            "b.rs",
+            "    println!(\"{}:INFO:pool ready in {}ms: {}\", now, ms, status);\n",
+        );
+        scan(&mut matcher);
+        let changes = matcher.changes_since(first).unwrap();
+        let rechecks: Vec<Recheck> = lines
+            .iter()
+            .zip(&before)
+            .map(|(line, found)| {
+                let previous = found.as_ref().map(PreviousMatch::from);
+                changes.recheck(&log_ref(line), false, previous.as_ref())
+            })
+            .collect();
+        assert_eq!(rechecks, [Recheck::Rematch, Recheck::Keep]);
+        let after = matcher.match_statement(&log_ref(lines[0]), false).unwrap();
+        assert!(after.header);
     }
 
     /// The messages, with a line number, matched to the statements now.

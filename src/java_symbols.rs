@@ -52,6 +52,10 @@ pub(crate) struct MessageRef {
     pub var_kinds: Vec<ValueKind>,
     /// The fully-qualified names the reference could refer to, in the order Java checks them.
     pub candidates: Vec<String>,
+    /// True if the constant is the format of a printf-style call, like
+    /// `System.out.printf(FORMAT, x)` or `String.format(FORMAT, x)`, so its conversions are the
+    /// placeholders.
+    pub printf: bool,
 }
 
 #[derive(Debug, PartialEq)]

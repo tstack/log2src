@@ -598,6 +598,10 @@ impl<'a> SourceQuery<'a> {
                     args_anchor = Some(wrapped.args_anchor);
                     printf = wrapped.printf;
                     kind = child.kind();
+                    if matches!(kind, "identifier" | "field_access") {
+                        // A format that is a constant, see `unwrap_message_call()`.
+                        kind = "printf_ref";
+                    }
                 } else if self.source_language.is_c_family()
                     && self.follows_message(outer, |arg| self.unwrap_message_call(arg).is_some())
                 {
@@ -628,6 +632,13 @@ impl<'a> SourceQuery<'a> {
                         }
                     }
                 }
+                if self.source_language == SourceLanguage::Java
+                    && outer == capture.node
+                    && self.is_java_printf_format(child)
+                {
+                    // A printf-style call, like `System.out.printf("...%n", x)`.
+                    printf = true;
+                }
                 if query.capture_names()[capture.index as usize] == "message-ref" {
                     // A log message that is a constant defined elsewhere, like
                     // `log.info(Messages.LOG_STARTING, name)`.
@@ -635,6 +646,30 @@ impl<'a> SourceQuery<'a> {
                         break;
                     }
                     kind = "message_ref";
+                }
+                if query.capture_names()[capture.index as usize] == "printf-ref" {
+                    // The format of a printf-style call that is a constant, like
+                    // `System.out.printf(FORMAT, x)`.  Unlike a log message, the argument
+                    // after it can be a literal.
+                    // A `String.format()` is only kept when it is wrapped in a log call or an
+                    // exception, like the ones with a literal, which are `message-call`s.
+                    let string_format = child
+                        .parent()
+                        .and_then(|args| args.parent())
+                        .and_then(|call| call.child_by_field_name("object"))
+                        .is_some_and(|object| {
+                            matches!(
+                                &self.source[object.byte_range()],
+                                "String" | "java.lang.String"
+                            )
+                        });
+                    if !printf
+                        || string_format
+                        || !is_constant_name(&self.source[child.byte_range()])
+                    {
+                        break;
+                    }
+                    kind = "printf_ref";
                 }
                 let mut raw = false;
                 // The string-literal in a C++ user-defined literal, like lnav's `"error"_error`,
@@ -704,7 +739,7 @@ impl<'a> SourceQuery<'a> {
                     kind = "string";
                 }
                 match kind {
-                    "message_ref" => {
+                    "message_ref" | "printf_ref" => {
                         got_string_literal = true;
                     }
                     "string_literal" | "string" | "concatenated_string" | "binary_expression" => {
@@ -1954,6 +1989,74 @@ impl<'a> SourceQuery<'a> {
     /// Check that a captured message argument looks like a reference to a constant, like
     /// `LOG_STARTING` or `Messages.LOG_STARTING`.  If the next argument is a string-literal,
     /// this argument is a Level or Marker and the literal is the message.
+    /// Check if a Java node is the format string of a printf-style call, like the first
+    /// argument of `System.out.printf()` or `String.format()`, which use `java.util.Formatter`
+    /// conversions instead of the `{}` placeholders of a logger.
+    ///
+    /// The format comes after a Locale, like `System.out.printf(Locale.ROOT, FORMAT, x)`.  A
+    /// call that starts with a Level, like log4j2's `logger.printf(Level.INFO, FORMAT, x)`, is
+    /// not one, since its first argument is not a format and its level is not in the format.
+    fn is_java_printf_format(&self, arg: Node) -> bool {
+        let Some(args) = arg.parent().filter(|p| p.kind() == "argument_list") else {
+            return false;
+        };
+        let mut cursor = args.walk();
+        let mut named = args
+            .named_children(&mut cursor)
+            .filter(|node| !node.kind().contains("comment"));
+        let Some(mut first) = named.next() else {
+            return false;
+        };
+        // A Level, like `Level.INFO` or `org.apache.logging.log4j.Level.INFO`.
+        if first.kind() == "field_access"
+            && self.source[first.byte_range()].rsplit('.').nth(1) == Some("Level")
+        {
+            return false;
+        }
+        // The same test as `unwrap_message_call()`'s.
+        if matches!(
+            first.kind(),
+            "identifier" | "field_access" | "method_invocation"
+        ) && self.source[first.byte_range()]
+            .to_ascii_lowercase()
+            .contains("locale")
+        {
+            let Some(next) = named.next() else {
+                return false;
+            };
+            first = next;
+        }
+        first == arg && self.is_java_printf_name(arg)
+    }
+
+    /// Check if a Java node is an argument of a printf-style call: a `printf()` of a
+    /// `PrintStream`, `PrintWriter` or `Console`, or the `format()` of `String` or of
+    /// `System.out` or `System.err`.  Other `format()` methods use other syntaxes, like
+    /// `MessageFormat.format()`, or format a value, like a `DateTimeFormatter`.
+    fn is_java_printf_name(&self, arg: Node) -> bool {
+        let Some(call) = arg
+            .parent()
+            .filter(|p| p.kind() == "argument_list")
+            .and_then(|args| args.parent())
+            .filter(|p| p.kind() == "method_invocation")
+        else {
+            return false;
+        };
+        let Some(name) = call.child_by_field_name("name") else {
+            return false;
+        };
+        match &self.source[name.byte_range()] {
+            "printf" => true,
+            "format" => call.child_by_field_name("object").is_some_and(|object| {
+                matches!(
+                    &self.source[object.byte_range()],
+                    "String" | "java.lang.String" | "System.out" | "System.err"
+                )
+            }),
+            _ => false,
+        }
+    }
+
     fn is_message_ref(&self, node: Node) -> bool {
         let text = &self.source[node.start_byte()..node.end_byte()];
         let name = text.rsplit('.').next().unwrap_or(text).trim();
@@ -3001,6 +3104,13 @@ impl<'a> SourceQuery<'a> {
         };
         let literal = if literal_kinds.contains(&first.kind()) {
             first
+        } else if kind == MessageCall::Printf
+            && matches!(first.kind(), "identifier" | "field_access")
+            && is_constant_name(&self.source[first.byte_range()])
+        {
+            // A format that is a constant, like `String.format(FORMAT, x)`, which is resolved
+            // with the other constants.
+            first
         } else {
             // A translated format string, like `fmt::format(_("..."), x)`.
             let inner = self.unwrap_message_call(first)?;
@@ -3647,7 +3757,7 @@ struct WrappedMessage<'a> {
 /// `%.2f`, into the `{}` placeholders that are used for the other Java messages.  The returned
 /// arguments give the index of the value for each placeholder, since conversions can refer to
 /// them out of order, like `%2$s` or `%<s`.
-fn printf_to_placeholders(text: &str) -> (String, Vec<Arg>) {
+pub(crate) fn printf_to_placeholders(text: &str) -> (String, Vec<Arg>) {
     static CONVERSION_REGEX: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"%(?:(\d+)\$)?([-#+ 0,(<]*)\d*(?:\.\d+)?(?:[tT][a-zA-Z]|[a-zA-Z%])|[{}]")
             .unwrap()

@@ -240,7 +240,7 @@ impl Cache {
 
 /// The revision of what extraction produces, which is bumped whenever that changes.  A cache
 /// database keeps what each revision extracted separately, and only this one's are used.
-pub const CACHE_REVISION: u32 = 71;
+pub const CACHE_REVISION: u32 = 75;
 
 /// A log statement and the file it is in, which has the details shared by all of the
 /// statements in the file.  This is what the matching API returns, and it serializes to a
@@ -621,6 +621,9 @@ pub struct SourceTree {
     /// Finds the candidate statements for the parts of a log message, for
     /// [`message_source::best_log_source`], which only uses the ones with enough literal text.
     find_prefilter: OnceLock<Prefilter>,
+    /// Finds the statements that could have written the header of a log message along with its
+    /// body, see [`header_reading()`].
+    header_prefilter: OnceLock<Prefilter>,
     /// The statements that matched log messages with a given file name and line number.  They
     /// are tried before the prefilter when another message has the same file and line.  An
     /// entry without statements is for a message that matched nothing, so the next ones with
@@ -973,6 +976,7 @@ impl SourceTree {
             log_prefilter: OnceLock::new(),
             fallback_prefilter: OnceLock::new(),
             find_prefilter: OnceLock::new(),
+            header_prefilter: OnceLock::new(),
             line_cache: RwLock::default(),
             files_by_name: RwLock::default(),
             learned_prefixes: RwLock::default(),
@@ -1175,6 +1179,7 @@ impl SourceTree {
         self.log_prefilter = OnceLock::new();
         self.fallback_prefilter = OnceLock::new();
         self.find_prefilter = OnceLock::new();
+        self.header_prefilter = OnceLock::new();
         // The statement IDs in the cache may now refer to different statements.
         self.line_cache
             .get_mut()
@@ -1572,6 +1577,69 @@ impl SourceTree {
         })
     }
 
+    /// The prefilter for the statements that could have written a message's header, which is
+    /// built if it has not been yet.  A logging call does not write the header, the logger
+    /// does, so these are the other statements with enough literal text, like a
+    /// `System.out.printf("%s:INFO:Loaded %s%n", Instant.now(), name)`.
+    fn header_prefilter(&self) -> &Prefilter {
+        self.header_prefilter.get_or_init(|| {
+            Prefilter::new_header(self.files_with_statements.values(), is_header_candidate)
+        })
+    }
+
+    /// The statements that wrote the header and the body of a log message, with the quality of
+    /// their literal text in the body, see [`header_reading()`].  `text` is the header and the
+    /// body, and the header is the first `header_len` bytes.  Only the statements with more
+    /// literal text than `beat` are tried, since the text in the body is part of it.
+    fn header_readings(
+        &self,
+        log_ref: &LogRef,
+        text: &str,
+        header_len: usize,
+        beat: Quality,
+    ) -> Vec<(StatementRef<'_>, Quality)> {
+        let file_ids = self.message_file_ids(log_ref);
+        if file_ids.as_ref().is_some_and(|ids| ids.is_empty()) {
+            return vec![];
+        }
+        let mut readings = Vec::new();
+        self.header_prefilter()
+            .candidates_starting_before(text, header_len, |(file_id, index)| {
+                if file_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.binary_search(&file_id).is_err())
+                {
+                    return;
+                }
+                let Some(stmt) = self
+                    .files_with_statements
+                    .get(&file_id)
+                    .and_then(|sif| sif.statement(index))
+                else {
+                    return;
+                };
+                if stmt.quality <= beat {
+                    return;
+                }
+                if let Some(quality) = header_reading(stmt.stmt, text, header_len) {
+                    readings.push((stmt, quality));
+                }
+            });
+        readings
+    }
+
+    /// The files that the file name in a log message refers to, see [`Self::files_named()`],
+    /// or `None` if the message has no file name.
+    fn message_file_ids(&self, log_ref: &LogRef) -> Option<Arc<[SourceFileID]>> {
+        match log_ref.details {
+            Some(LogDetails {
+                file: Some(filename),
+                ..
+            }) => Some(self.files_named(filename)),
+            _ => None,
+        }
+    }
+
     /// The statements in `prefilter` that might match some or all of `text`, which is the body
     /// of the log message or the start of it, since their key literal is in it, limited to the
     /// source files with the message's file name, if it has one.  A statement that matches part
@@ -1584,13 +1652,7 @@ impl SourceTree {
         text: &str,
     ) -> Vec<(StatementID, StatementRef<'_>)> {
         let mut candidates = Vec::new();
-        let file_ids = match log_ref.details {
-            Some(LogDetails {
-                file: Some(filename),
-                ..
-            }) => Some(self.files_named(filename)),
-            _ => None,
-        };
+        let file_ids = self.message_file_ids(log_ref);
         // None of the statements are in the message's file, like one from a library.
         if file_ids.as_ref().is_some_and(|ids| ids.is_empty()) {
             return candidates;
@@ -2034,12 +2096,27 @@ fn explains_enough(best: Option<&StatementRef>, body: &str) -> bool {
             total += 1;
         }
     }
-    let literal = best.quality.total();
+    explains_with(best.stmt, best.quality, total, runs)
+}
+
+/// [`explains_enough()`] for a statement whose literal text in the message has `literal`
+/// quality, where the message has `total` characters that are not whitespace and `runs` runs
+/// of whitespace between them.
+fn explains_with(stmt: &Statement, literal: Quality, total: usize, runs: usize) -> bool {
+    let literal = literal.total();
     if literal * 100 >= total * MIN_EXPLAINED_PERCENT {
         return true;
     }
-    let values = best.stmt.pattern().captures_len() - 1;
-    literal >= values && runs <= best.stmt.literal_whitespace_runs()
+    let values = stmt.pattern().captures_len() - 1;
+    literal >= values && runs <= stmt.literal_whitespace_runs()
+}
+
+/// [`explains_enough()`] for a statement that wrote the header of a message too, and whose
+/// literal text in `body` has `literal` quality, see [`header_reading()`].
+fn explains_after_header(stmt: &Statement, literal: Quality, body: &str) -> bool {
+    let total = Quality::of_text(body).total();
+    let runs = body.split_whitespace().count().saturating_sub(1);
+    explains_with(stmt, literal, total, runs)
 }
 
 /// Find the first of the ordered candidates whose statement matches `body`.  A statement that
@@ -2130,6 +2207,56 @@ const MIN_FALLBACK_ALNUM: usize = 3;
 /// [`MIN_FALLBACK_QUALITY`] and [`MIN_FALLBACK_ALNUM`].
 fn has_fallback_quality(stmt: &Statement) -> bool {
     stmt.quality.total() >= MIN_FALLBACK_QUALITY && stmt.quality.alnum >= MIN_FALLBACK_ALNUM
+}
+
+/// Check if a statement could have written the header of a log message, see
+/// [`header_reading()`]: a statement that is not a logging call, since the logger writes the
+/// header for those, with enough literal text to be matched.
+fn is_header_candidate(stmt: &Statement) -> bool {
+    stmt.category != MessageCategory::Log && has_fallback_quality(stmt)
+}
+
+/// Check if a statement wrote the header of a log message as well as its body, like a
+/// `System.out.printf("%s:INFO:Loaded %s%n", Instant.now(), name)` whose timestamp and level
+/// the log format read as the header, and return the quality of its literal text in the body.
+/// `text` is the header and the body, as they are in the line, and the header is the first
+/// `header_len` bytes.  The statement has to match all of `text` and have some of its literal
+/// text in the header, since otherwise a placeholder took all of the header, and the body is
+/// matched by itself for that.  Since the log format already read the header, only the
+/// literal text in the body counts, so a header's `:INFO:` does not make a statement better
+/// than one that matches the body by itself.  That has to be enough to match a statement that
+/// is not a logging call, see [`has_fallback_quality()`].
+fn header_reading(stmt: &Statement, text: &str, header_len: usize) -> Option<Quality> {
+    // The prefilter found the statement by text in the header, but one that starts with
+    // literal text, like `"cargo"`, has to be at the start of the line.
+    if stmt
+        .leading_literal()
+        .is_some_and(|literal| !text.starts_with(literal))
+    {
+        return None;
+    }
+    let pattern = stmt.pattern();
+    match_stats::record_pattern_check();
+    if !pattern.is_match(text) || !stmt.values_fit_kinds(pattern, text) {
+        return None;
+    }
+    let caps = pattern.captures(text)?;
+    let (mut in_header, mut in_body) = (Quality::ZERO, Quality::ZERO);
+    let mut add_literal = |start: usize, end: usize| {
+        let split = header_len.clamp(start, end);
+        in_header += Quality::of_text(&text[start..split]);
+        in_body += Quality::of_text(&text[split..end]);
+    };
+    let mut last = 0;
+    for value in caps.iter().skip(1).flatten() {
+        if value.start() > last {
+            add_literal(last, value.start());
+        }
+        last = last.max(value.end());
+    }
+    add_literal(last, text.len());
+    let enough = in_body.total() >= MIN_FALLBACK_QUALITY && in_body.alnum >= MIN_FALLBACK_ALNUM;
+    (in_header.total() > 0 && enough).then_some(in_body)
 }
 
 /// How far a statement is from the line number in a log message, or zero if there is none.
@@ -2394,6 +2521,10 @@ pub struct StatementMatch {
     /// The offsets of the text at the start of the message that no statement produced, like
     /// the device name that the Linux kernel's `dev_info()` adds.
     prefix: Option<(u32, u32)>,
+    /// True if the statement wrote the header of the message too, like a
+    /// `System.out.printf("%s:INFO:...", Instant.now())`, so it produced the header and all of
+    /// the body, see [`LogRef::header_and_body()`].
+    pub header: bool,
 }
 
 impl StatementMatch {
@@ -2405,6 +2536,16 @@ impl StatementMatch {
 
     fn text<'a>(&self, body: &'a str) -> Option<&'a str> {
         body.get(self.text.0 as usize..self.text.1 as usize)
+    }
+
+    /// The text of `log_ref` that the statement produced: the header and the body for a
+    /// statement that wrote the header too, see [`Self::header`], or else its part of the body.
+    fn text_in<'a>(&self, log_ref: &LogRef<'a>) -> Option<&'a str> {
+        if self.header {
+            log_ref.header_and_body().map(|(text, _)| text)
+        } else {
+            self.text(log_ref.body())
+        }
     }
 }
 
@@ -3385,7 +3526,10 @@ impl LogMatcher {
         // The text that the statement produced is known here, so it is not looked for again.
         let variables = if options.extract_variables {
             match_stats::timed(Step::Variables, || {
-                Some(extract_variables_from(found.text(body)?, src_ref.stmt))
+                Some(extract_variables_from(
+                    found.text_in(log_ref)?,
+                    src_ref.stmt,
+                ))
             })?
         } else {
             Vec::new()
@@ -3453,6 +3597,26 @@ impl LogMatcher {
         })
     }
 
+    /// [`Self::extract_variables()`] for all of a log message, which, unlike its body, also
+    /// has the values in the header of a message whose statement wrote the header too, like
+    /// the timestamp of a `System.out.printf("%s:INFO:...", Instant.now())`, see
+    /// [`StatementMatch::header`].  `found` is the match of `log_ref` from
+    /// [`Self::match_statement()`], which says which of its text the statement produced.
+    pub fn extract_variables_in(
+        &self,
+        found: &StatementMatch,
+        log_ref: &LogRef,
+    ) -> Option<Vec<VariablePair>> {
+        if found.header {
+            let (_, src_ref, _) = self.locate(found.id)?;
+            let text = found.text_in(log_ref)?;
+            return Some(match_stats::timed(Step::Variables, || {
+                extract_variables_from(text, src_ref.stmt)
+            }));
+        }
+        self.extract_variables(found.id, log_ref.body())
+    }
+
     /// The statement with the given ID, the tree it is in, and its index in its file's
     /// `matchable_statements()`.  The roots number their files separately, so the file is
     /// looked for in each, with the ID's epoch, which only one has.
@@ -3501,6 +3665,7 @@ impl LogMatcher {
                 Some(prefix) => Some(offsets_in(body, prefix)?),
                 None => None,
             },
+            header: false,
         })
     }
 
@@ -3549,6 +3714,18 @@ impl LogMatcher {
         .map(|((src_ref, _), _)| src_ref);
         let best_explains = explains_enough(best.as_ref(), body);
         if !best_explains {
+            // A statement that wrote the header too competes with the best one for the body,
+            // like a logging call does, since the body alone often matches a statement with
+            // less text that did not write it, like `"{}: {}"`.  Like the readings below, it is
+            // only looked for when the best statement does not explain enough of the body, and
+            // they compete with it, so one that finds a better statement is used instead.
+            let header =
+                match_stats::timed(Step::Header, || self.header_match(log_ref, best.as_ref()));
+            // A reading has to be better than the best statement and the header's.
+            let beats = |score: Quality| {
+                best.as_ref().is_none_or(|best| score > best.quality)
+                    && header.as_ref().is_none_or(|(_, quality)| score > *quality)
+            };
             let trimmed = body.trim();
             // A prefix that was found in front of an earlier message from the statement.
             let learned = match_stats::timed(Step::Learned, || {
@@ -3559,7 +3736,7 @@ impl LogMatcher {
             });
             // The same test as for the slow way's reading below.
             if let Some((src_ref, start, score)) = learned {
-                if best.as_ref().is_none_or(|best| score > best.quality) {
+                if beats(score) {
                     let prefix = message_source::prefix_end(trimmed, start)
                         .and_then(|end| trim_prefix(&trimmed[..end]));
                     let explains = explains_after_prefix(&src_ref, body, prefix);
@@ -3580,7 +3757,7 @@ impl LogMatcher {
                 self.explain_log_body(log_ref, fallback, best.as_ref())
             });
             if let Some((source, learnable)) = explained {
-                if best.as_ref().is_none_or(|best| source.score > best.quality) {
+                if beats(source.score) {
                     if let (Some(learnable), Some(prefix), Some(start)) =
                         (&learnable, source.prefix.as_deref(), source.start)
                     {
@@ -3615,6 +3792,9 @@ impl LogMatcher {
                     }
                 }
             }
+            if let Some((found, _)) = header {
+                return (Some(found), Outcome::Header);
+            }
         }
         let found = best.and_then(|src_ref| {
             self.to_statement_match(src_ref, body, body, None, best_explains, false)
@@ -3625,6 +3805,51 @@ impl LogMatcher {
             Outcome::Unmatched
         };
         (found, outcome)
+    }
+
+    /// The statement that wrote the header of a log message along with its body, if one did
+    /// and it is better than `best`, the statement that matched the body by itself, see
+    /// [`header_reading()`].  It is better when it has more literal text in the body, or
+    /// `best` is not a logging call, since one that wrote the header is logging.  For the same
+    /// text, `best` is kept, since a match of the body is what is expected.  The quality of the
+    /// statement's literal text in the body is returned too.
+    fn header_match(
+        &self,
+        log_ref: &LogRef,
+        best: Option<&StatementRef>,
+    ) -> Option<(StatementMatch, Quality)> {
+        let (text, header_len) = log_ref.header_and_body()?;
+        let lineno = log_ref.details.as_ref().and_then(|details| details.lineno);
+        let level = log_ref.level();
+        // The quality that a reading has to beat: a logging call's, or nothing for the other
+        // statements, which one that wrote the header is better than.
+        let beat = best
+            .filter(|best| best.category == MessageCategory::Log)
+            .map_or(Quality::ZERO, |best| best.quality);
+        let (src_ref, quality) = self
+            .roots
+            .values()
+            .flat_map(|coll| coll.header_readings(log_ref, text, header_len, beat))
+            .min_by(|(lhs, lhs_quality), (rhs, rhs_quality)| {
+                rhs_quality
+                    .cmp(lhs_quality)
+                    .then_with(|| compare_candidates(lhs, rhs, lineno, level))
+            })?;
+        let better =
+            best.is_none_or(|best| best.category != MessageCategory::Log || quality > best.quality);
+        if !better {
+            return None;
+        }
+        let body = log_ref.body();
+        let found = StatementMatch {
+            id: self.statement_id(src_ref)?,
+            explains_message: explains_after_header(src_ref.stmt, quality, body),
+            from_reading: false,
+            text: offsets_in(body, body)?,
+            prefix: None,
+            header: true,
+        };
+        Some((found, quality))
     }
 
     /// Find the statement that produced the most of a log message when none matches enough of
@@ -3876,6 +4101,18 @@ static JAVA_QUERY: LazyLock<String> = LazyLock::new(|| {
                         arguments: (argument_list . (_) . [(identifier) (field_access)] @message-ref)
                         (#match? @object-name "{JAVA_LOGGER_OBJECT}")
                         (#eq? @method-name "log")
+                    )
+                    ; A printf-style format that is a constant, like System.out.printf(FORMAT, x),
+                    ; or after a Locale, like System.out.printf(Locale.ROOT, FORMAT, x)
+                    (method_invocation
+                        name: (identifier) @method-name
+                        arguments: (argument_list . [(identifier) (field_access)] @printf-ref)
+                        (#match? @method-name "^(printf|format)$")
+                    )
+                    (method_invocation
+                        name: (identifier) @method-name
+                        arguments: (argument_list . (_) . [(identifier) (field_access)] @printf-ref)
+                        (#match? @method-name "^(printf|format)$")
                     )
                     ; An exception, like throw new IllegalStateException("...") or
                     ; throw new IOException(String.format("...", x))
@@ -4469,6 +4706,12 @@ pub struct LogDetails<'a> {
     pub level: Option<LogLevel>,
     #[serde(skip_serializing)]
     pub body: Option<&'a str>,
+    /// The text in front of the body that the log format read, like the timestamp and level,
+    /// which is part of the line right before the body.  A statement can have written it too,
+    /// like a `System.out.printf("%s:INFO:Loaded %s%n", Instant.now(), name)` that prints its
+    /// own header, see [`LogRef::header_and_body()`].
+    #[serde(skip_serializing)]
+    pub header: Option<&'a str>,
 }
 
 impl<'a> LogDetails<'a> {
@@ -4501,6 +4744,7 @@ impl<'a> LogRefBuilder<'a> {
             .with_thread(captures.name("thread").map(|m| m.as_str()))
             .with_level(captures.name("level").map(|m| m.as_str()))
             .with_body(captures.name("body").map(|m| m.as_str()))
+            .with_header(captures.name("body").map(|m| &content[..m.start()]))
             .build(content)
     }
 
@@ -4524,6 +4768,13 @@ impl<'a> LogRefBuilder<'a> {
     /// text from the log message.  An `Unknown` level is the same as none.
     pub fn with_log_level(mut self, level: Option<LogLevel>) -> Self {
         self.details.level = level.filter(|level| *level != LogLevel::Unknown);
+        self
+    }
+
+    /// The text in front of the body in the line, see [`LogDetails::header`].  It has to be a
+    /// slice of the line that [`Self::build()`] gets, right before the body, or it is not used.
+    pub fn with_header(mut self, header: Option<&'a str>) -> Self {
+        self.details.header = header.filter(|header| !header.is_empty());
         self
     }
 
@@ -4620,6 +4871,28 @@ impl<'a> LogRef<'a> {
         } else {
             self.line
         }
+    }
+
+    /// The header and the body together, as they are in the line, and the length of the
+    /// header, if the message has a header, see [`LogDetails::header`].  `None` if the header
+    /// is not the text of the line right before the body.
+    pub fn header_and_body(self) -> Option<(&'a str, usize)> {
+        let LogDetails {
+            header: Some(header),
+            body: Some(body),
+            ..
+        } = self.details?
+        else {
+            return None;
+        };
+        let (header_start, header_end) = offsets_in(self.line, header)?;
+        let (body_start, body_end) = offsets_in(self.line, body)?;
+        (header_end == body_start).then(|| {
+            (
+                &self.line[header_start as usize..body_end as usize],
+                header.len(),
+            )
+        })
     }
 
     pub fn level(&self) -> Option<LogLevel> {
@@ -4842,7 +5115,7 @@ pub fn extract_logging_guarded(sources: &[CodeSource], guard: &WorkGuard) -> Vec
                             args_target = ArgsTarget::Statement;
                         }
                     }
-                    "message_ref" => {
+                    "message_ref" | "printf_ref" => {
                         let range = result.range;
                         let text = &code.buffer[range.start_byte..range.end_byte];
                         let level = result.level();
@@ -4864,6 +5137,7 @@ pub fn extract_logging_guarded(sources: &[CodeSource], guard: &WorkGuard) -> Vec
                             vars: vec![],
                             var_kinds: vec![],
                             candidates: symbols.candidates(text, range.start_byte),
+                            printf: result.kind == "printf_ref",
                         });
                         args_target = ArgsTarget::MessageRef;
                     }
@@ -5026,6 +5300,7 @@ mod tests {
             lineno: Some(146),
             level: Some(LogLevel::Info),
             body: Some("JvmPauseMonitor-n0: Started"),
+            header: Some("2025-04-10 22:12:52 INFO  JvmPauseMonitor:146 - "),
         });
         assert_eq!(
             result,
@@ -5830,6 +6105,226 @@ class Same {
         assert!(caller
             .iter()
             .all(|stmt| stmt.qualified_name == "com.example.cc.Caller.start"));
+    }
+
+    const PRINTF_SRC: &str = r#"package com.example.cc;
+
+class Caller {
+    private static final String USING_DIR = "%s:INFO:Using key directory: %s%n";
+    private static final String NOT_FOUND = "Cannot find bootstrap class: %s";
+    void start(String dir, String name, int count, long ms) {
+        System.out.printf("%s:INFO:JCC lib path %s%n", now(), dir);
+        System.err.printf("%s:ERROR:Unable to delete %s: %d%%%n", now(), name, count);
+        System.out.format("Took %2$d ms for %1$s%n", name, ms);
+        System.out.printf(USING_DIR, now(), dir);
+        System.out.printf(USING_DIR, "literal time", dir);
+        LOG.warn(String.format(NOT_FOUND, name));
+        String path = String.format(NOT_FOUND, name);
+        formatter.format(DATE_PATTERN);
+        LOG.info("{} used 100% of {}", name, dir);
+    }
+}
+"#;
+
+    #[test]
+    fn test_java_printf() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("com/example/cc/Caller.java");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, PRINTF_SRC).unwrap();
+        let matcher = matcher_for(temp_dir.path());
+
+        let found: Vec<(usize, MessageCategory, LogLevel, String)> = matcher
+            .statements()
+            .map(|stmt| {
+                (
+                    stmt.line_no,
+                    stmt.category,
+                    stmt.level,
+                    stmt.pattern().as_str().to_string(),
+                )
+            })
+            .sorted()
+            .collect();
+        let other = MessageCategory::Other;
+        let unknown = LogLevel::Unknown;
+        assert_eq!(
+            found,
+            vec![
+                (
+                    7,
+                    other,
+                    unknown,
+                    r"(?s)^(.*):INFO:JCC lib path (.*?)\s*$".to_string()
+                ),
+                (
+                    8,
+                    other,
+                    unknown,
+                    r"(?s)^(.*):ERROR:Unable to delete (.*): (.*)%\s*$".to_string()
+                ),
+                (
+                    9,
+                    other,
+                    unknown,
+                    r"(?s)^Took (.*) ms for (.*?)\s*$".to_string()
+                ),
+                (
+                    10,
+                    other,
+                    unknown,
+                    r"(?s)^(.*):INFO:Using key directory: (.*?)\s*$".to_string()
+                ),
+                (
+                    11,
+                    other,
+                    unknown,
+                    r"(?s)^(.*):INFO:Using key directory: (.*?)\s*$".to_string()
+                ),
+                (
+                    12,
+                    MessageCategory::Log,
+                    LogLevel::Warn,
+                    r"(?s)^Cannot find bootstrap class: (.*)$".to_string()
+                ),
+                // A `%` in a logger's message is not a conversion.
+                (
+                    15,
+                    MessageCategory::Log,
+                    LogLevel::Info,
+                    r"(?s)^(.*) used 100% of (.*)$".to_string()
+                ),
+            ]
+        );
+
+        let fallback = LogMatchOptions {
+            fallback: true,
+            ..Default::default()
+        };
+        let match_line = |msg: &str| {
+            let log_ref = LogRefBuilder::new().with_body(Some(msg)).build(msg);
+            matcher
+                .match_log_statement(&log_ref, &fallback)
+                .and_then(|mapping| {
+                    let line_no = mapping.src_ref?.line_no;
+                    let vars: Vec<(String, String)> = mapping
+                        .variables
+                        .into_iter()
+                        .map(|var| (var.expr, var.value))
+                        .collect();
+                    Some((line_no, vars))
+                })
+        };
+        assert_eq!(
+            match_line("2026-12-18T23:35:56.010Z:INFO:JCC lib path /opt/jcc"),
+            Some((
+                7,
+                vars(&[("now()", "2026-12-18T23:35:56.010Z"), ("dir", "/opt/jcc")])
+            ))
+        );
+        assert_eq!(
+            match_line("2026-12-18T23:35:56.010Z:ERROR:Unable to delete a.jar: 5%"),
+            Some((
+                8,
+                vars(&[
+                    ("now()", "2026-12-18T23:35:56.010Z"),
+                    ("name", "a.jar"),
+                    ("count", "5")
+                ])
+            ))
+        );
+        // The explicit indexes pick the arguments out of order.
+        assert_eq!(
+            match_line("Took 12 ms for load"),
+            Some((9, vars(&[("ms", "12"), ("name", "load")])))
+        );
+        assert_eq!(
+            match_line("Cannot find bootstrap class: com.example.Main"),
+            Some((12, vars(&[("name", "com.example.Main")])))
+        );
+    }
+
+    /// A statement that wrote the header of a message, which the log format read, along with
+    /// its body: the body by itself matches a logging call with less text.
+    const HEADER_SRC: &str = r#"package com.example.cc;
+
+class Caller {
+    private static final String USING_DIR = "%s:INFO:Using key directory: %s%n";
+    void start(String dir, String name, String key) {
+        System.out.printf("%s:INFO:Found main class: %s for key: %s%n", now(), name, key);
+        System.out.printf(USING_DIR, now(), dir);
+        LOG.info("Found {}", name);
+        LOG.info("{}: {}", name, dir);
+        LOG.info("Loaded {} for key: {}", name, key);
+        System.out.printf("%s:INFO:Loaded %s for key: %s%n", now(), name, key);
+        System.out.println("[WARN] Disk is full");
+        System.out.printf(Locale.ROOT, FETCHED, now(), name);
+    }
+    private static final String FETCHED = "%s:INFO:Fetched %s from cache%n";
+}
+"#;
+
+    #[test]
+    fn test_header_reading() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("com/example/cc/Caller.java");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, HEADER_SRC).unwrap();
+        let matcher = matcher_for(temp_dir.path());
+        let format =
+            Regex::new(r"^(?<timestamp>\d{4}-\d\d-\d\dT[\d:.]+Z):(?<level>[A-Z]+):(?<body>.*)$")
+                .unwrap();
+
+        // Returns the line of the statement, if it wrote the header, and the values.
+        let match_line = |line: &str| {
+            let log_ref = match format.captures(line) {
+                Some(captures) => LogRefBuilder::new().build_from_captures(captures, line),
+                None => LogRefBuilder::new()
+                    .with_level(Some("WARN"))
+                    .with_header(Some(&line[..7]))
+                    .with_body(Some(&line[7..]))
+                    .build(line),
+            };
+            let found = matcher.match_statement(&log_ref, false)?;
+            let src_ref = matcher.statement(found.id)?;
+            let vars: Vec<(String, String)> = matcher
+                .extract_variables_in(&found, &log_ref)?
+                .into_iter()
+                .map(|var| (var.expr, var.value))
+                .collect();
+            Some((src_ref.line_no, found.header, vars))
+        };
+        let ts = "2026-12-18T23:35:56.010Z";
+        assert_eq!(
+            match_line(&format!("{ts}:INFO:Found main class: Main for key: jcc")),
+            Some((
+                6,
+                true,
+                vars(&[("now()", ts), ("name", "Main"), ("key", "jcc")])
+            ))
+        );
+        // From a constant.
+        assert_eq!(
+            match_line(&format!("{ts}:INFO:Using key directory: /etc/keys")),
+            Some((7, true, vars(&[("now()", ts), ("dir", "/etc/keys")])))
+        );
+        // The logging call has as much text in the body, so it is kept.
+        assert_eq!(
+            match_line(&format!("{ts}:INFO:Loaded Main for key: jcc")),
+            Some((10, false, vars(&[("name", "Main"), ("key", "jcc")])))
+        );
+        // A header without a placeholder, with the level read from `[WARN]`.
+        assert_eq!(match_line("[WARN] Disk is full"), Some((12, true, vec![])));
+        // A constant format after a Locale.
+        assert_eq!(
+            match_line(&format!("{ts}:INFO:Fetched Main from cache")),
+            Some((13, true, vars(&[("now()", ts), ("name", "Main")])))
+        );
+        // A body that was not written with a header matches as usual.
+        assert_eq!(
+            match_line(&format!("{ts}:INFO:Found something")),
+            Some((8, false, vars(&[("name", "something")])))
+        );
     }
 
     #[test]
@@ -9649,8 +10144,22 @@ class Main {
         let stmts = extract_logging(&[code], &ProgressTracker::new())
             .pop()
             .unwrap();
-        // Neither `AUDIT_MARKER` nor `CONFIG_PATH` is a message.
-        assert!(stmts.message_refs.is_empty());
+        // The format is resolved with the other constants, but neither `AUDIT_MARKER` nor
+        // `CONFIG_PATH` is a message.
+        let refs: Vec<(&str, bool, LogLevel, &[String])> = stmts
+            .message_refs
+            .iter()
+            .map(|r| (r.text.as_str(), r.printf, r.level, r.vars.as_slice()))
+            .collect();
+        assert_eq!(
+            refs,
+            vec![(
+                "FORMAT",
+                true,
+                LogLevel::Info,
+                &["\"literal arg\"".to_string()][..]
+            )]
+        );
         let src_refs = stmts.log_statements;
         let found: Vec<(&str, LogLevel)> = src_refs
             .iter()
