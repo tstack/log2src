@@ -3617,6 +3617,30 @@ impl LogMatcher {
         self.extract_variables(found.id, log_ref.body())
     }
 
+    /// [`Self::extract_variables_in()`] for a statement that only the ID is known for, like one
+    /// from a schema that was kept, without the [`StatementMatch`] that says whether it wrote
+    /// the header of the message too.  That is checked again, with only this statement: if it
+    /// matches the header and the body together, the way [`Self::match_statement()`] found such
+    /// a statement, the values come from both, or else they come from the body, see
+    /// [`Self::extract_variables()`].  `None` if the statement is not found or it produced none
+    /// of the message.
+    pub fn extract_variables_by_id(
+        &self,
+        id: StatementId,
+        log_ref: &LogRef,
+    ) -> Option<Vec<VariablePair>> {
+        let (_, src_ref, _) = self.locate(id)?;
+        let header_text = log_ref
+            .header_and_body()
+            .filter(|(text, header_len)| header_reading(src_ref.stmt, text, *header_len).is_some());
+        if let Some((text, _)) = header_text {
+            return Some(match_stats::timed(Step::Variables, || {
+                extract_variables_from(text, src_ref.stmt)
+            }));
+        }
+        self.extract_variables(id, log_ref.body())
+    }
+
     /// The statement with the given ID, the tree it is in, and its index in its file's
     /// `matchable_statements()`.  The roots number their files separately, so the file is
     /// looked for in each, with the ID's epoch, which only one has.
@@ -6287,8 +6311,12 @@ class Caller {
             };
             let found = matcher.match_statement(&log_ref, false)?;
             let src_ref = matcher.statement(found.id)?;
-            let vars: Vec<(String, String)> = matcher
-                .extract_variables_in(&found, &log_ref)?
+            let found_vars = matcher.extract_variables_in(&found, &log_ref)?;
+            assert_eq!(
+                matcher.extract_variables_by_id(found.id, &log_ref).as_ref(),
+                Some(&found_vars)
+            );
+            let vars: Vec<(String, String)> = found_vars
                 .into_iter()
                 .map(|var| (var.expr, var.value))
                 .collect();
