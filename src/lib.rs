@@ -1454,9 +1454,21 @@ impl SourceTree {
 
     /// Remember that a log message matched nothing, if it has a file name and line number that
     /// can be cached and no earlier message with them matched anything.  An entry with
-    /// statements is left alone, since those may match the next message.
+    /// statements is left alone, since those may match the next message.  Nothing is
+    /// remembered when a logging call in the file covers the line: the message is then from
+    /// another version of that call, like one from before an edit to its text, and the next
+    /// message with the same file and line can be from this version.
     fn remember_unmatched(&self, log_ref: &LogRef) {
         if let Some(key) = self.line_cache_key(log_ref) {
+            let covered = self.files_with_statements.get(&key.0).is_some_and(|sif| {
+                sif.matchable_statements().any(|src_ref| {
+                    src_ref.category == MessageCategory::Log
+                        && (src_ref.line_no..=src_ref.end_line_no).contains(&key.1)
+                })
+            });
+            if covered {
+                return;
+            }
             self.line_cache
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3553,9 +3565,12 @@ impl LogMatcher {
     /// Without `fallback`, a message that matches nothing is remembered by its file name and
     /// line number, and the next messages with the same ones are not looked for, so the time
     /// spent on a log with a lot of messages from code that is not in the roots, or that
-    /// log2src does not understand, is not spent over and over.  Like the cache of the
-    /// statements that matched, this depends on the order of the messages: a message that would
-    /// match is not found if one with the same file and line that did not match came first.
+    /// log2src does not understand, is not spent over and over.  A line that a logging call
+    /// covers is not remembered, since a message from another version of that call, like one
+    /// logged before its text was edited, says nothing about the next one.  Otherwise, like the
+    /// cache of the statements that matched, this depends on the order of the messages: a
+    /// message that would match is not found if one with the same file and line that did not
+    /// match came first.
     pub fn match_statement(&self, log_ref: &LogRef, fallback: bool) -> Option<StatementMatch> {
         let start = std::time::Instant::now();
         if !fallback && self.known_unmatched(log_ref) {
@@ -5900,6 +5915,35 @@ class Dup {
         matcher.extract_log_statements(&tracker);
         assert_eq!(cached(&matcher), None);
         assert_eq!(match_line(&matcher, "count is 3", false), Some(6));
+    }
+
+    #[test]
+    fn test_line_cache_unmatched_from_edited_statement() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("com/example/Dup.java");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, DUP_SRC).unwrap();
+        let matcher = matcher_for(temp_dir.path());
+
+        let match_line = |msg: &str| {
+            let log_ref = LogRefBuilder::new()
+                .with_file(Some("Dup.java"))
+                .with_lineno(Some(6))
+                .with_body(Some(msg))
+                .build(msg);
+            matcher
+                .match_log_statement(&log_ref, &LogMatchOptions::default())
+                .and_then(|mapping| mapping.src_ref)
+                .map(|src_ref| src_ref.line_no)
+        };
+
+        // A message from before the statement on line 6 was edited to say "total is": it
+        // matches nothing, but isn't remembered, since a statement is on that line...
+        assert_eq!(match_line("sum was 3"), None);
+        let coll = matcher.roots.values().next().unwrap();
+        assert!(coll.line_cache.read().unwrap().is_empty());
+        // ...so a message from the edited statement, with the same file and line, is found.
+        assert_eq!(match_line("total is 4"), Some(6));
     }
 
     #[test]
