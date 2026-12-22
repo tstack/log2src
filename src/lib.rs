@@ -240,7 +240,7 @@ impl Cache {
 
 /// The revision of what extraction produces, which is bumped whenever that changes.  A cache
 /// database keeps what each revision extracted separately, and only this one's are used.
-pub const CACHE_REVISION: u32 = 75;
+pub const CACHE_REVISION: u32 = 77;
 
 /// A log statement and the file it is in, which has the details shared by all of the
 /// statements in the file.  This is what the matching API returns, and it serializes to a
@@ -4153,6 +4153,23 @@ static JAVA_QUERY: LazyLock<String> = LazyLock::new(|| {
                         arguments: (argument_list . (_) . [(identifier) (field_access)] @printf-ref)
                         (#match? @method-name "^(printf|format)$")
                     )
+                    ; The format of a method in the file that is a wrapper for a printf-style call,
+                    ; like logInfo("Loaded %s", name) or logInfo(FORMAT, name), which is checked
+                    ; by `is_printf_wrapper_format()`
+                    (expression_statement
+                        (method_invocation
+                            name: (identifier) @method-name
+                            arguments: (argument_list
+                                [(string_literal) (binary_expression) (identifier) (field_access)] @wrapper-format)
+                        )
+                    )
+                    (lambda_expression
+                        body: (method_invocation
+                            name: (identifier) @method-name
+                            arguments: (argument_list
+                                [(string_literal) (binary_expression) (identifier) (field_access)] @wrapper-format)
+                        )
+                    )
                     ; An exception, like throw new IllegalStateException("...") or
                     ; throw new IOException(String.format("...", x))
                     (throw_statement
@@ -5154,7 +5171,7 @@ pub fn extract_logging_guarded(sources: &[CodeSource], guard: &WorkGuard) -> Vec
                             args_target = ArgsTarget::Statement;
                         }
                     }
-                    "message_ref" | "printf_ref" => {
+                    "message_ref" | "printf_ref" | "wrapper_ref" => {
                         let range = result.range;
                         let text = &code.buffer[range.start_byte..range.end_byte];
                         let level = result.level();
@@ -5176,7 +5193,8 @@ pub fn extract_logging_guarded(sources: &[CodeSource], guard: &WorkGuard) -> Vec
                             vars: vec![],
                             var_kinds: vec![],
                             candidates: symbols.candidates(text, range.start_byte),
-                            printf: result.kind == "printf_ref",
+                            printf: matches!(result.kind.as_str(), "printf_ref" | "wrapper_ref"),
+                            printf_wrapper: result.kind == "wrapper_ref",
                         });
                         args_target = ArgsTarget::MessageRef;
                     }
@@ -6397,6 +6415,221 @@ class Caller {
             match_line(&format!("{ts}:INFO:Found something")),
             Some((8, false, vars(&[("name", "something")])))
         );
+    }
+
+    /// Methods that format their arguments, see `PrintfWrapper` in source_query.rs.
+    const PRINTF_WRAPPER_SRC: &str = r#"package com.example.cc;
+
+class Caller {
+    private static final String LOG_INFO_FORMAT = "%s:INFO:%s%n";
+    private static final String USING_DIR = "Using key directory: %s";
+    private static final String BRACES = "Constant 100% done {}";
+    void start(String dir, String name, List<String> keys) {
+        logInfo("JCC lib path %s", dir);
+        logInfo(USING_DIR, dir);
+        Caller.logError("Unable to delete %s: %s", dir, name);
+        keys.forEach(key -> this.logInfo("Found key %s", key));
+        log(Level.WARNING, "Low on %s", name);
+        logPlain("Not a format %s");
+        logPlain("Is a format %s", name);
+        logBraces("Braces {} and %s", name);
+        LOG.info("Logger {} and %s", name);
+        logInfo(dir, name);
+        logInfo("Literal 100% done {}", name);
+        logInfo("Concat " + dir + " 100% done {}", name);
+        logInfo(BRACES, name);
+        System.out.printf("Direct {} and %s", name);
+    }
+    private static void logInfo(String format, Object... args) {
+        System.out.printf(LOG_INFO_FORMAT, Instant.now(), String.format(format, args));
+    }
+    private static void logError(String format, Object... args) {
+        System.err.println(format.formatted(args));
+    }
+    private static void log(Level level, String format, Object... args) {
+        System.out.printf(Locale.ROOT, format, args);
+    }
+    private static void logPlain(String msg) {
+        System.out.println(msg);
+    }
+    private static void logPlain(String format, Object... args) {
+        logPlain(String.format(format, args));
+    }
+    private static void logBraces(String format, Object... args) {
+        LOG.info(format, args);
+    }
+    private static void info(String format, Object... args) {
+        System.out.printf(format, args);
+    }
+}
+"#;
+
+    #[test]
+    fn test_java_printf_wrapper() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("com/example/cc/Caller.java");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, PRINTF_WRAPPER_SRC).unwrap();
+        let matcher = matcher_for(temp_dir.path());
+
+        let found: Vec<(usize, MessageCategory, LogLevel, String)> = matcher
+            .statements()
+            .filter(|stmt| stmt.name == "start")
+            .map(|stmt| {
+                (
+                    stmt.line_no,
+                    stmt.category,
+                    stmt.level,
+                    stmt.pattern().as_str().to_string(),
+                )
+            })
+            .sorted()
+            .collect();
+        let log = MessageCategory::Log;
+        let expected = [
+            (8, log, LogLevel::Info, r"(?s)^JCC lib path (.*)$"),
+            (9, log, LogLevel::Info, r"(?s)^Using key directory: (.*)$"),
+            (
+                10,
+                log,
+                LogLevel::Error,
+                r"(?s)^Unable to delete (.*): (.*)$",
+            ),
+            (11, log, LogLevel::Info, r"(?s)^Found key (.*)$"),
+            (12, log, LogLevel::Warn, r"(?s)^Low on (.*)$"),
+            // The overload that does not format the message is not told apart.
+            (
+                13,
+                MessageCategory::Other,
+                LogLevel::Unknown,
+                r"(?s)^Not a format (.*)$",
+            ),
+            (
+                14,
+                MessageCategory::Other,
+                LogLevel::Unknown,
+                r"(?s)^Is a format (.*)$",
+            ),
+            (
+                15,
+                MessageCategory::Other,
+                LogLevel::Unknown,
+                r"(?s)^Braces (.*) and %s$",
+            ),
+            // Not a call to the method in the file.
+            (16, log, LogLevel::Info, r"(?s)^Logger (.*) and %s$"),
+            // The `{}` is preferred for a wrapper, but not for the printf-style call itself.
+            (18, log, LogLevel::Info, r"(?s)^Literal 100% done (.*)$"),
+            (19, log, LogLevel::Info, r"(?s)^Concat (.*) 100% done (.*)$"),
+            (20, log, LogLevel::Info, r"(?s)^Constant 100% done (.*)$"),
+            (
+                21,
+                MessageCategory::Other,
+                LogLevel::Unknown,
+                r"(?s)^Direct \{\} and (.*)$",
+            ),
+        ]
+        .map(|(line_no, category, level, pattern)| (line_no, category, level, pattern.to_string()));
+        assert_eq!(found, expected);
+
+        // The wrapper writes the header, which the log format reads.
+        let format =
+            Regex::new(r"^(?<timestamp>\d{4}-\d\d-\d\dT[\d:.]+Z):(?<level>[A-Z]+):(?<body>.*)$")
+                .unwrap();
+        let match_line = |line: &str| {
+            let log_ref =
+                LogRefBuilder::new().build_from_captures(format.captures(line).unwrap(), line);
+            let found = matcher.match_statement(&log_ref, false)?;
+            let vars: Vec<(String, String)> = matcher
+                .extract_variables_in(&found, &log_ref)?
+                .into_iter()
+                .map(|var| (var.expr, var.value))
+                .collect();
+            Some((matcher.statement(found.id)?.line_no, vars))
+        };
+        assert_eq!(
+            match_line("2026-12-18T23:35:56.010Z:INFO:JCC lib path /opt/jcc"),
+            Some((8, vars(&[("dir", "/opt/jcc")])))
+        );
+        assert_eq!(
+            match_line("2026-12-18T23:35:56.010Z:INFO:Using key directory: /etc/keys"),
+            Some((9, vars(&[("dir", "/etc/keys")])))
+        );
+    }
+
+    /// The line, pattern, and arguments of the statements in the methods named `start`.
+    fn wrapper_statements(source: &str) -> Vec<(usize, String, Vec<FormatArgument>)> {
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs::write(temp_dir.path().join("Caller.java"), source).unwrap();
+        let matcher = matcher_for(temp_dir.path());
+        matcher
+            .statements()
+            .filter(|stmt| stmt.name == "start")
+            .map(|stmt| {
+                (
+                    stmt.line_no,
+                    stmt.pattern().as_str().to_string(),
+                    stmt.args.clone(),
+                )
+            })
+            .sorted_by_key(|(line_no, _, _)| *line_no)
+            .collect()
+    }
+
+    #[test]
+    fn test_java_printf_wrapper_concatenation() {
+        let found = wrapper_statements(
+            r#"class Caller {
+    private static final String PREFIX = "Cache";
+    void start(String name, int ms) {
+        logInfo("Concat " + name);
+        logInfo("Mixed " + name + " took %d ms", ms);
+        logInfo(PREFIX + " is ready");
+    }
+    static void logInfo(String format, Object... args) {
+        System.out.println(String.format(format, args));
+    }
+}
+"#,
+        );
+        let name = || FormatArgument::Named("name".to_string());
+        let expected = [
+            (4, r"(?s)^Concat (.*)$", vec![name()]),
+            // Line 5 mixes expressions and conversions, which is not supported.
+            (6, r"(?s)^Cache is ready$", vec![]),
+        ]
+        .map(|(line_no, pattern, args)| (line_no, pattern.to_string(), args));
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn test_java_printf_wrapper_overloads() {
+        let found = wrapper_statements(
+            r#"class Caller {
+    void start(String name, IOException e) {
+        logError("Failed to start", e);
+        logError("Broken " + name, e);
+        logError("Unable to write %s: %s", name, e);
+    }
+    static void logError(String msg, Throwable t) {
+        System.err.println(msg + t);
+    }
+    static void logError(String format, Object... args) {
+        System.err.println(String.format(format, args));
+    }
+}
+"#,
+        );
+        let found: Vec<(usize, &str)> = found
+            .iter()
+            .map(|(line_no, pattern, _)| (*line_no, pattern.as_str()))
+            .collect();
+        let expected = [
+            (3, r"(?s)^Failed to start$"),
+            (4, r"(?s)^Broken (.*)$"),
+            (5, r"(?s)^Unable to write (.*): (.*)$"),
+        ];
+        assert_eq!(found, expected);
     }
 
     #[test]

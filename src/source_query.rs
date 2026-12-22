@@ -22,6 +22,19 @@ pub struct SourceQuery<'a> {
     filename: &'a str,
     tree: Tree,
     source_language: SourceLanguage,
+    /// The Java methods in the file that wrap a printf-style call.
+    printf_wrappers: Vec<PrintfWrapper>,
+}
+
+/// A Java method that passes its last two parameters to a printf-style call, like
+/// `void logInfo(String format, Object... args) { System.out.println(String.format(format, args)); }`,
+/// so the calls to it are printf-style calls too.
+struct PrintfWrapper {
+    name: String,
+    /// The simple name of the class that declares the method.
+    class: String,
+    /// The position of the parameter that is the format.
+    format_position: usize,
 }
 
 /// An argument for a placeholder and the kind of value its expression produces.
@@ -232,12 +245,17 @@ impl<'a> SourceQuery<'a> {
                 }
             }
         }
-        SourceQuery {
+        let mut retval = SourceQuery {
             source,
             filename: code.filename.as_str(),
             tree,
             source_language: code.info.language,
+            printf_wrappers: vec![],
+        };
+        if code.info.language == SourceLanguage::Java {
+            retval.printf_wrappers = retval.find_printf_wrappers();
         }
+        retval
     }
 
     /// Blank out the `#if`/`#else`/`#endif` family of directives so the parser sees the code in
@@ -636,8 +654,24 @@ impl<'a> SourceQuery<'a> {
                     && outer == capture.node
                     && self.is_java_printf_format(child)
                 {
-                    // A printf-style call, like `System.out.printf("...%n", x)`.
-                    printf = true;
+                    // A printf-style call, like `System.out.printf("...%n", x)`.  A wrapper is
+                    // only known by its name, so a `{}` in the message means that it is for
+                    // some other method that uses the placeholders of a logger.
+                    printf = !(self.source[child.byte_range()].contains("{}")
+                        && self.is_printf_wrapper_format(child));
+                }
+                if query.capture_names()[capture.index as usize] == "wrapper-format" {
+                    // An argument of any call, which is only a message if it is the format of a
+                    // method like `logInfo(String format, Object... args)`.
+                    if !self.is_printf_wrapper_format(child) {
+                        break;
+                    }
+                    if matches!(kind, "identifier" | "field_access") {
+                        if !is_constant_name(&self.source[child.byte_range()]) {
+                            break;
+                        }
+                        kind = "wrapper_ref";
+                    }
                 }
                 if query.capture_names()[capture.index as usize] == "message-ref" {
                     // A log message that is a constant defined elsewhere, like
@@ -739,7 +773,7 @@ impl<'a> SourceQuery<'a> {
                     kind = "string";
                 }
                 match kind {
-                    "message_ref" | "printf_ref" => {
+                    "message_ref" | "printf_ref" | "wrapper_ref" => {
                         got_string_literal = true;
                     }
                     "string_literal" | "string" | "concatenated_string" | "binary_expression" => {
@@ -804,27 +838,34 @@ impl<'a> SourceQuery<'a> {
                         }
                         if printf {
                             // A Java `String.format()` message, so the printf-style
-                            // conversions need to become placeholders.  Concatenated
-                            // expressions would mix the two kinds of placeholders.
-                            if concat_args
+                            // conversions need to become placeholders.
+                            let has_exprs = concat_args
                                 .iter()
-                                .any(|(arg, _)| matches!(arg, FormatArgument::Named(_)))
-                            {
-                                break;
+                                .any(|(arg, _)| matches!(arg, FormatArgument::Named(_)));
+                            if has_exprs {
+                                // Concatenated expressions would mix the two kinds of
+                                // placeholders, so only keep a message for a wrapper that has
+                                // no conversions, like `logInfo("Loaded " + name)`.
+                                if !self.is_printf_wrapper_format(child)
+                                    || concat_pattern.as_ref().is_some_and(|p| p.contains('%'))
+                                {
+                                    break;
+                                }
+                            } else {
+                                // The constants would have to be resolved before the
+                                // conversions are found, which is not done.
+                                concat_parts.clear();
+                                let Some(text) = concat_pattern
+                                    .take()
+                                    .map(Cow::Owned)
+                                    .or_else(|| self.string_contents(child))
+                                else {
+                                    break;
+                                };
+                                let (pattern, args) = printf_to_placeholders(&text);
+                                concat_pattern = Some(pattern);
+                                concat_args = args;
                             }
-                            // The constants would have to be resolved before the conversions
-                            // are found, which is not done.
-                            concat_parts.clear();
-                            let Some(text) = concat_pattern
-                                .take()
-                                .map(Cow::Owned)
-                                .or_else(|| self.string_contents(child))
-                            else {
-                                break;
-                            };
-                            let (pattern, args) = printf_to_placeholders(&text);
-                            concat_pattern = Some(pattern);
-                            concat_args = args;
                         }
                         // only return results after the format string literal, other captures
                         // are not relevant.
@@ -1997,6 +2038,9 @@ impl<'a> SourceQuery<'a> {
     /// call that starts with a Level, like log4j2's `logger.printf(Level.INFO, FORMAT, x)`, is
     /// not one, since its first argument is not a format and its level is not in the format.
     fn is_java_printf_format(&self, arg: Node) -> bool {
+        if self.is_printf_wrapper_format(arg) {
+            return true;
+        }
         let Some(args) = arg.parent().filter(|p| p.kind() == "argument_list") else {
             return false;
         };
@@ -2054,6 +2098,98 @@ impl<'a> SourceQuery<'a> {
                 )
             }),
             _ => false,
+        }
+    }
+
+    /// Check if a Java node is the format in a call to one of the `printf_wrappers`.  A call on
+    /// another object, like `LOG.info("...")`, is not a call to a method in this file.  The
+    /// method is only looked up by name, so its overloads are assumed to be wrappers too.
+    fn is_printf_wrapper_format(&self, arg: Node) -> bool {
+        let Some(args) = arg.parent().filter(|p| p.kind() == "argument_list") else {
+            return false;
+        };
+        let Some(call) = args.parent().filter(|p| p.kind() == "method_invocation") else {
+            return false;
+        };
+        let name = self.field_text(call, "name");
+        let object = self.field_text(call, "object");
+        self.printf_wrappers.iter().any(|wrapper| {
+            name == Some(&wrapper.name)
+                && object.is_none_or(|object| object == "this" || object == wrapper.class)
+                && Self::non_comments(args).get(wrapper.format_position) == Some(&arg)
+        })
+    }
+
+    fn field_text(&self, node: Node, field: &str) -> Option<&str> {
+        node.child_by_field_name(field)
+            .map(|child| &self.source[child.byte_range()])
+    }
+
+    fn non_comments(node: Node) -> Vec<Node> {
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor)
+            .filter(|child| !child.kind().contains("comment"))
+            .collect()
+    }
+
+    /// Find the Java methods in the file that are printf wrappers, see [`PrintfWrapper`].
+    fn find_printf_wrappers(&self) -> Vec<PrintfWrapper> {
+        let mut wrappers = vec![];
+        Self::visit(self.root_node(), &mut |node| {
+            if node.kind() == "method_declaration" {
+                wrappers.extend(self.printf_wrapper(node));
+            }
+        });
+        wrappers
+    }
+
+    fn printf_wrapper(&self, method: Node) -> Option<PrintfWrapper> {
+        let params = Self::non_comments(method.child_by_field_name("parameters")?);
+        let [.., format, variadic] = params.as_slice() else {
+            return None;
+        };
+        if variadic.kind() != "spread_parameter"
+            || self.field_text(*format, "type") != Some("String")
+        {
+            return None;
+        }
+        let format_name = self.field_text(*format, "name")?;
+        let variadic_name = Self::non_comments(*variadic)
+            .into_iter()
+            .find_map(|child| self.field_text(child, "name"))?;
+        let class = std::iter::successors(method.parent(), |node| node.parent())
+            .find(|node| node.kind().ends_with("_declaration"))?;
+        let mut formats = false;
+        Self::visit(method.child_by_field_name("body")?, &mut |call| {
+            formats |= call.kind() == "method_invocation"
+                && self.formats_params(call, format_name, variadic_name);
+        });
+        formats.then_some(PrintfWrapper {
+            name: self.field_text(method, "name")?.to_string(),
+            class: self.field_text(class, "name")?.to_string(),
+            format_position: params.len() - 2,
+        })
+    }
+
+    /// Check if a Java call is a printf-style one with the given parameters as the format and
+    /// all of its arguments, like `String.format(format, args)` or `format.formatted(args)`.
+    fn formats_params(&self, call: Node, format: &str, variadic: &str) -> bool {
+        let Some(args) = call.child_by_field_name("arguments") else {
+            return false;
+        };
+        let text = |node: &Node| &self.source[node.byte_range()];
+        match Self::non_comments(args).as_slice() {
+            [.., first, last] => {
+                text(first) == format
+                    && text(last) == variadic
+                    && self.is_java_printf_format(*first)
+            }
+            [only] => {
+                text(only) == variadic
+                    && self.field_text(call, "object") == Some(format)
+                    && self.field_text(call, "name") == Some("formatted")
+            }
+            [] => false,
         }
     }
 

@@ -56,6 +56,9 @@ pub(crate) struct MessageRef {
     /// `System.out.printf(FORMAT, x)` or `String.format(FORMAT, x)`, so its conversions are the
     /// placeholders.
     pub printf: bool,
+    /// True if that call is to a method in the file that wraps a printf-style call, whose
+    /// messages can use `{}` placeholders instead.
+    pub printf_wrapper: bool,
 }
 
 #[derive(Debug, PartialEq)]

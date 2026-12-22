@@ -904,7 +904,9 @@ impl Statement {
     /// Create a statement for a Java log call whose message is the given constant value.  The
     /// location is the call site, not where the constant is defined.
     pub(crate) fn from_message_ref(message_ref: &MessageRef, value: &str) -> Option<Statement> {
-        let (text, printf_args) = if message_ref.printf {
+        // A `{}` is preferred for a wrapper, like for a literal.
+        let braces = message_ref.printf_wrapper && value.contains("{}");
+        let (text, printf_args) = if message_ref.printf && !braces {
             let (pattern, args) = source_query::printf_to_placeholders(value);
             (Cow::Owned(pattern), Some(args))
         } else {
