@@ -845,14 +845,16 @@ fn prune_log_calls_with(
             // A call that is known not to be logging, like `Err(...)`, is never counted.
             continue;
         }
+        // A call in another language, like Java's `sb.append("...")`, is not to a macro.
+        let macro_level = macro_levels
+            .get(call_name)
+            .filter(|_| language.is_c_family());
         if stmt.level == LogLevel::Unknown && !*from_arg {
-            let name_level = match name_levels.get(call_name) {
-                Some(level) => *level,
-                None => {
-                    let level = match macro_levels.get(call_name) {
-                        Some(ml) => Some(ml.level),
-                        None => LogLevel::from_name(call_name),
-                    };
+            let name_level = match (macro_level, name_levels.get(call_name)) {
+                (Some(ml), _) => Some(ml.level),
+                (None, Some(level)) => *level,
+                (None, None) => {
+                    let level = LogLevel::from_name(call_name);
                     name_levels.insert(call_name.to_string(), level);
                     level
                 }
@@ -868,16 +870,18 @@ fn prune_log_calls_with(
             log_calls.insert(
                 call_name.to_string(),
                 LogCall {
-                    family: match macro_levels.get(call_name) {
-                        // The macro's level comes from the call it makes.
-                        Some(ml) => ml.family.clone(),
-                        None => LogLevel::call_family(call_name),
-                    },
+                    family: LogLevel::call_family(call_name),
                     ..LogCall::default()
                 },
             );
         }
         let log_call = log_calls.get_mut(call_name).unwrap();
+        if let Some(ml) = macro_level {
+            // The macro's level comes from the call it makes.
+            if log_call.family != ml.family {
+                log_call.family = ml.family.clone();
+            }
+        }
         log_call.statements += 1;
         *log_call.levels.entry(stmt.level).or_default() += 1;
     }
@@ -8062,6 +8066,41 @@ void report(const char *first, const char *second) {
         .unwrap();
         assert!(matcher.refresh(None, &tracker).changes() > 0);
         assert_eq!(level(&matcher), Some(LogLevel::Warn));
+    }
+
+    #[test]
+    fn test_macro_levels_other_language() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        for (name, src) in [
+            (
+                "a.h",
+                "#define append(fmt, ...) log_error(\"native \" fmt, ##__VA_ARGS__)\n",
+            ),
+            (
+                "a.c",
+                "void f(int x)\n{\n    append(\"from c %d\", x);\n}\n",
+            ),
+            (
+                "A.java",
+                "class A {\n  void f(StringBuilder sb) {\n    sb.append(\"from java\");\n  }\n}\n",
+            ),
+        ] {
+            fs::write(temp_dir.path().join(name), src).unwrap();
+        }
+        let matcher = matcher_for(temp_dir.path());
+        let found: BTreeMap<String, (LogLevel, MessageCategory)> = matcher
+            .statements()
+            .map(|stmt| (stmt.text.clone(), (stmt.level, stmt.category)))
+            .collect();
+        assert_eq!(
+            found.get(r#""from c %d""#),
+            Some(&(LogLevel::Error, MessageCategory::Log))
+        );
+        // The macro has the same name, but is only for C and C++.
+        assert_eq!(
+            found.get(r#""from java""#),
+            Some(&(LogLevel::Unknown, MessageCategory::Other))
+        );
     }
 
     #[test]
