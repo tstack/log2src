@@ -25,8 +25,13 @@ struct IgnoreChain {
 
 impl IgnoreChain {
     /// Build the chain for the .gitignore files in the directories above the given path, up to
-    /// the root of the git repository that contains it.
+    /// the root of the git repository that contains it.  If the path is the root of a
+    /// repository, there are none, since git does not look in the directories above it, even if
+    /// they are in another repository, like a home directory that is kept in git.
     fn for_ancestors_of(path: &Path) -> Self {
+        if path.join(".git").exists() {
+            return Self::default();
+        }
         let ancestors: Vec<&Path> = path.ancestors().skip(1).collect();
         let Some(repo_index) = ancestors.iter().position(|dir| dir.join(".git").exists()) else {
             return Self::default();
@@ -1291,6 +1296,27 @@ mod test {
         write_file(&repo.join("project/skip/gen.rs"), "");
 
         let mut tree = SourceHierTree::from(&repo.join("project"));
+        tree.sync();
+        assert_eq!(new_file_names(&mut tree), vec!["main.rs"]);
+    }
+
+    #[test]
+    fn test_gitignore_above_nested_repo() {
+        let temp_dir = tempdir().expect("Failed to create temporary directory");
+        let outer = temp_dir.path();
+
+        fs::create_dir(outer.join(".git")).unwrap();
+        write_file(&outer.join(".gitignore"), "*\n");
+        write_file(&outer.join("project/.gitignore"), "*.py\n");
+        write_file(&outer.join("project/main.rs"), "");
+        write_file(&outer.join("project/app.py"), "");
+
+        // The project is ignored until it is a repository of its own.
+        let mut tree = SourceHierTree::from(&outer.join("project"));
+        tree.sync();
+        assert!(new_file_names(&mut tree).is_empty());
+
+        fs::create_dir(outer.join("project/.git")).unwrap();
         tree.sync();
         assert_eq!(new_file_names(&mut tree), vec!["main.rs"]);
     }
