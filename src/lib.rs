@@ -240,7 +240,7 @@ impl Cache {
 
 /// The revision of what extraction produces, which is bumped whenever that changes.  A cache
 /// database keeps what each revision extracted separately, and only this one's are used.
-pub const CACHE_REVISION: u32 = 82;
+pub const CACHE_REVISION: u32 = 83;
 
 /// A log statement and the file it is in, which has the details shared by all of the
 /// statements in the file.  This is what the matching API returns, and it serializes to a
@@ -5733,6 +5733,55 @@ class Main {
                 vars(&[("y", "1"), ("x", "2"), ("y", "3")]),
                 vars(&[("y", "1"), ("z", "2"), ("x", "3")]),
                 vars(&[("x", "1"), ("y", "2")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_java_message_format_quotes() {
+        let code = CodeSource::from_string(
+            Path::new("in-mem.java"),
+            r#"
+class Main {
+  void run(String x, String y) {
+    log.info(MessageFormat.format("Can''t open {0} file", x));
+    log.info(MessageFormat.format("set '{0}' to {0}", x));
+    log.info(MessageFormat.format("Didn\''t load " + y + " for '{' {0}", x));
+    log.info(MessageFormat.format("no quotes {0}", x));
+    log.info("Can''t format {}", x);
+    log.info(String.format("Can''t print %s", x));
+  }
+}
+"#,
+        );
+        let stmts = extract_logging(&[code], &ProgressTracker::new())
+            .pop()
+            .unwrap()
+            .log_statements;
+        let patterns: Vec<&str> = stmts.iter().map(|s| s.pattern().as_str()).collect();
+        assert_eq!(
+            patterns,
+            vec![
+                "(?s)^Can't open (.*) file$",
+                r"(?s)^set \{0\} to (.*)$",
+                r"(?s)^Didn't load (.*) for \{ (.*)$",
+                "(?s)^no quotes (.*)$",
+                // Only MessageFormat uses these quotes.
+                "(?s)^Can''t format (.*)$",
+                "(?s)^Can''t print (.*)$",
+            ]
+        );
+        let line = "Didn't load b for { a";
+        let vars: Vec<(String, String)> =
+            extract_variables(&LogRefBuilder::new().build(line), &stmts[2])
+                .into_iter()
+                .map(|var| (var.expr, var.value))
+                .collect();
+        assert_eq!(
+            vars,
+            vec![
+                ("y".to_string(), "b".to_string()),
+                ("x".to_string(), "a".to_string())
             ]
         );
     }

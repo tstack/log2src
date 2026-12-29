@@ -591,6 +591,7 @@ impl<'a> SourceQuery<'a> {
                 // The node whose following siblings are the arguments for the placeholders.
                 let mut args_anchor = None;
                 let mut printf = false;
+                let mut message_format = false;
                 // The name of the call that formats a wrapped message, like `fmt::format`.
                 let mut format_call = None;
                 if let Some(lambda) = outer.parent().filter(|p| p.kind() == "lambda_expression") {
@@ -615,6 +616,7 @@ impl<'a> SourceQuery<'a> {
                     child = wrapped.literal;
                     args_anchor = Some(wrapped.args_anchor);
                     printf = wrapped.printf;
+                    message_format = wrapped.message_format;
                     kind = child.kind();
                     if matches!(kind, "identifier" | "field_access") {
                         // A format that is a constant, see `unwrap_message_call()`.
@@ -844,7 +846,10 @@ impl<'a> SourceQuery<'a> {
                                 )))
                         .then(|| self.java_followed_pieces(child))
                         .flatten();
-                        if let Some(pieces) = followed {
+                        let unquoted = message_format
+                            .then(|| self.unquoted_pieces(child, followed.as_deref()))
+                            .flatten();
+                        if let Some(pieces) = unquoted.or(followed) {
                             (concat_pattern, concat_args, concat_parts) =
                                 self.java_followed_pattern(pieces);
                         } else if child.kind() == "binary_expression" {
@@ -2406,6 +2411,29 @@ impl<'a> SourceQuery<'a> {
         (Some(pattern), args, Self::with_constant(parts))
     }
 
+    /// The pieces of a Java `MessageFormat` pattern without its quotes, or None if it does not
+    /// have any.  `followed` is from [`Self::java_followed_pieces()`].
+    fn unquoted_pieces(
+        &self,
+        node: Node<'a>,
+        followed: Option<&[ConcatPiece<'a>]>,
+    ) -> Option<Vec<ConcatPiece<'a>>> {
+        let mut pieces = followed.map(<[_]>::to_vec).unwrap_or_else(|| {
+            let mut pieces = vec![];
+            self.flatten_concat(node, &mut pieces);
+            pieces
+        });
+        let mut found = false;
+        let mut quoted = false;
+        for piece in &mut pieces {
+            if let ConcatPiece::Literal(text) = piece {
+                found |= text.contains('\'');
+                *text = Cow::Owned(unquote_message_format(text, &mut quoted));
+            }
+        }
+        found.then_some(pieces)
+    }
+
     /// Get the value of a Java string-literal or concatenation of string-literals, like the
     /// initializer for `static final String MSG = "abc " + "def";`.
     pub(crate) fn java_literal_value(&self, node: Node<'a>) -> Option<String> {
@@ -3567,6 +3595,8 @@ impl<'a> SourceQuery<'a> {
                 first
             },
             printf: kind == MessageCall::Printf,
+            message_format: kind == MessageCall::Format
+                && self.source_language == SourceLanguage::Java,
         })
     }
 
@@ -4189,6 +4219,47 @@ struct WrappedMessage<'a> {
     args_anchor: Node<'a>,
     /// True if the placeholders are printf-style conversions in a Java message.
     printf: bool,
+    /// True if the message is a Java `MessageFormat` pattern, which has its own quotes, see
+    /// `unquote_message_format()`.
+    message_format: bool,
+}
+
+/// Remove the quotes from the text of a Java `MessageFormat` pattern: `''` is an apostrophe,
+/// and the text between single apostrophes is literal, like `'{0}'`.  `quoted` is whether the
+/// text starts between two of them, and is updated for the text that follows it in a
+/// concatenation.
+fn unquote_message_format(text: &str, quoted: &mut bool) -> String {
+    let mut retval = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // The apostrophe can be escaped in the source.
+            '\\' if chars.peek() != Some(&'\'') => {
+                retval.push(c);
+                retval.extend(chars.next());
+            }
+            '\\' | '\'' => {
+                if c == '\\' {
+                    chars.next();
+                }
+                let mut rest = chars.clone();
+                if rest.peek() == Some(&'\\') {
+                    rest.next();
+                }
+                if rest.next() == Some('\'') {
+                    chars = rest;
+                    retval.push('\'');
+                } else {
+                    *quoted = !*quoted;
+                }
+            }
+            // A literal brace would otherwise look like a placeholder, so use an escape.
+            '{' if *quoted => retval.push_str("\\u007b"),
+            '}' if *quoted => retval.push_str("\\u007d"),
+            _ => retval.push(c),
+        }
+    }
+    retval
 }
 
 /// Convert the printf-style conversions in a Java `String.format()` message, like `%s` or
