@@ -549,6 +549,12 @@ fn run_match(cli: &Cli, args: &MatchArgs) -> miette::Result<()> {
     };
     let mut accumulator = MessageAccumulator::new(log_matcher, log_format, match_options, count);
 
+    if let (Some(message), None) = (&args.message, &args.format) {
+        // This is a single message, even if it has more than one line.
+        accumulator.process_bare_msg(message.trim_end_matches(['\r', '\n']));
+        return finish_match(cli, accumulator);
+    }
+
     let reader = BufReader::new(reader);
     for (lineno, line_res) in reader.lines().skip(start).enumerate() {
         if accumulator.at_limit() {
@@ -576,6 +582,10 @@ fn run_match(cli: &Cli, args: &MatchArgs) -> miette::Result<()> {
         }
     }
 
+    finish_match(cli, accumulator)
+}
+
+fn finish_match(cli: &Cli, accumulator: MessageAccumulator) -> miette::Result<()> {
     let retval = accumulator.eof();
     if cli.verbose {
         eprintln!("{}", log2src::take_match_stats());

@@ -81,6 +81,35 @@ fn match_message() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// A message with more than one line is still a single message.
+#[test]
+fn match_multi_line_message() -> Result<(), Box<dyn std::error::Error>> {
+    let source_dir = tempfile::tempdir()?;
+    let source = source_dir.path().join("Main.java");
+    std::fs::write(
+        &source,
+        r#"class Main {
+  void run(String a, String b) {
+    log.info("first {}\nsecond {}", a, b);
+  }
+}
+"#,
+    )?;
+    let mut cmd = common_settings::CommandGuard::new("match")?;
+    cmd.arg("-d")
+        .arg(source_dir.path().to_str().unwrap())
+        .arg("--message")
+        .arg("first 1\nsecond 2\n");
+    let output = cmd.cmd.output()?;
+    let stdout = String::from_utf8(output.stdout)?;
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(
+        stdout.contains(r#""variables":[{"expr":"a","value":"1"},{"expr":"b","value":"2"}]"#),
+        "{stdout}"
+    );
+    Ok(())
+}
+
 #[test]
 fn missing_source() -> Result<(), Box<dyn std::error::Error>> {
     let mut cmd = common_settings::CommandGuard::new("statements")?;
