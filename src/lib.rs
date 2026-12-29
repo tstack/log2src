@@ -240,7 +240,7 @@ impl Cache {
 
 /// The revision of what extraction produces, which is bumped whenever that changes.  A cache
 /// database keeps what each revision extracted separately, and only this one's are used.
-pub const CACHE_REVISION: u32 = 81;
+pub const CACHE_REVISION: u32 = 82;
 
 /// A log statement and the file it is in, which has the details shared by all of the
 /// statements in the file.  This is what the matching API returns, and it serializes to a
@@ -4303,8 +4303,11 @@ static KOTLIN_QUERY: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-static JAVA_PLACEHOLDER_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\{[^{}]*}|\\\{([^}]*)}"#).unwrap());
+/// The groups are the expression in a string template, like `\{name}`, and the index of the
+/// argument for a `MessageFormat` placeholder, like `{1}` or `{0,number,#.##}`.
+static JAVA_PLACEHOLDER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\\\{([^}]*)}|\{\s*(\d{1,4})\s*(?:,[^{}]*)?}|\{[^{}]*}"#).unwrap()
+});
 
 /// A printf-style conversion, like `%-5d`, `%'.2f`, `%1$s`, or glibc's `%m`, followed by the
 /// conversion characters that are accepted.  There are no capture groups since the other
@@ -4735,7 +4738,7 @@ impl SourceLanguage {
                     (SourceLanguage::Rust | SourceLanguage::Java | SourceLanguage::Cpp, 0) => {
                         FormatArgument::Named(cap.as_str().to_string())
                     }
-                    (SourceLanguage::Rust | SourceLanguage::Cpp, 1) => {
+                    (SourceLanguage::Rust | SourceLanguage::Java | SourceLanguage::Cpp, 1) => {
                         FormatArgument::Positional(cap.as_str().parse().unwrap())
                     }
                     _ => unreachable!(),
@@ -5680,6 +5683,58 @@ fn main() {
             },]
         );
         assert_eq!(src_refs[1].line_no, 4);
+    }
+
+    #[test]
+    fn test_java_numbered_placeholders() {
+        let code = CodeSource::from_string(
+            Path::new("in-mem.java"),
+            r#"
+class Main {
+  void run(String x, String y) {
+    log.info(MessageFormat.format("bee {1} ay {0} end", x, y));
+    LOGGER.log(Level.INFO, "jul {1,number,#.##} then {0} and {1}", x, y);
+    log.info(MessageFormat.format("joined {1} " + z + " and {0}", x, y));
+    log.info("slf4j {} then {}", x, y);
+  }
+}
+"#,
+        );
+        let stmts = extract_logging(&[code], &ProgressTracker::new())
+            .pop()
+            .unwrap()
+            .log_statements;
+        let found: Vec<Vec<(String, String)>> = std::iter::zip(
+            &stmts,
+            [
+                "bee 1 ay 2 end",
+                "jul 1 then 2 and 3",
+                "joined 1 2 and 3",
+                "slf4j 1 then 2",
+            ],
+        )
+        .map(|(stmt, line)| {
+            extract_variables(&LogRefBuilder::new().build(line), stmt)
+                .into_iter()
+                .map(|var| (var.expr, var.value))
+                .collect()
+        })
+        .collect();
+        let vars = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(expr, value)| (expr.to_string(), value.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            found,
+            vec![
+                vars(&[("y", "1"), ("x", "2")]),
+                vars(&[("y", "1"), ("x", "2"), ("y", "3")]),
+                vars(&[("y", "1"), ("z", "2"), ("x", "3")]),
+                vars(&[("x", "1"), ("y", "2")]),
+            ]
+        );
     }
 
     #[test]

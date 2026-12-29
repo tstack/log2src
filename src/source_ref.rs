@@ -2893,7 +2893,7 @@ mod tests {
                 SourceLanguage::Java,
                 "{0} of {1}",
                 r"(?s)^(.*) of (.*)$",
-                vec![Placeholder, Placeholder],
+                vec![Positional(0), Positional(1)],
             ),
         ];
         for (language, text, pattern, expected_args) in cases {
