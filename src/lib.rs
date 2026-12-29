@@ -240,7 +240,7 @@ impl Cache {
 
 /// The revision of what extraction produces, which is bumped whenever that changes.  A cache
 /// database keeps what each revision extracted separately, and only this one's are used.
-pub const CACHE_REVISION: u32 = 79;
+pub const CACHE_REVISION: u32 = 81;
 
 /// A log statement and the file it is in, which has the details shared by all of the
 /// statements in the file.  This is what the matching API returns, and it serializes to a
@@ -4087,6 +4087,10 @@ static RUST_PLACEHOLDER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 /// The names of Java loggers and of their methods that log at a level.  `config` is anchored
 /// since it is part of so many other names, like `loadConfig`.
 const JAVA_LOGGER_OBJECT: &str = "log(ger)?|LOG(GER)?";
+/// The names that only match `JAVA_LOGGER_OBJECT` because of a word that has "log" in it, like
+/// `errorDialog`, `catalog`, or `loginService`, and not `loginLogger`, which has another "log"
+/// after that word.
+const JAVA_NOT_LOGGER_OBJECT: &str = "(([dD]ia|[cC]ata|[aA]na|[bB]ack|[pP]ro|(^|_)b|B)log|(DIA|CATA|ANA|BACK|PRO|(^|_)B)LOG|log(in|ic|on|out|o([^a-z]|$))|LOG(IN|IC|ON|OUT|O([^A-Z]|$)))([^lL]|[lL]([^oO]|[oO][^gG]))*$";
 const JAVA_LEVEL_METHODS: &str = "fine|^config$|debug|info|warn|trace|error|severe|fatal";
 
 /// The methods that are not given to the patterns for builders in the Java query, since a
@@ -4099,11 +4103,16 @@ const JAVA_NOT_BUILDER_METHODS: &str =
 /// for the patterns with an anchor.
 const JAVA_COMMENTS: &str = "[(line_comment) (block_comment)]*";
 
+/// The object that a method is called on, or the field that holds it, like the `logger` in
+/// `this.logger.info("...")` or `Message.logger.trace("...")`.
+const JAVA_OBJECT_NAME: &str =
+    "[(identifier) @object-name (field_access field: (identifier) @object-name)]";
+
 static JAVA_QUERY: LazyLock<String> = LazyLock::new(|| {
     format!(
         r#"
                     (method_invocation
-                        object: (identifier) @object-name
+                        object: {JAVA_OBJECT_NAME}
                         name: (identifier) @method-name
                         arguments: [
                             (argument_list (template_expression
@@ -4114,11 +4123,12 @@ static JAVA_QUERY: LazyLock<String> = LazyLock::new(|| {
                                 [(string_literal) (binary_expression)] @arguments)
                         ]
                         (#match? @object-name "{JAVA_LOGGER_OBJECT}")
+                        (#not-match? @object-name "{JAVA_NOT_LOGGER_OBJECT}")
                         (#match? @method-name "^log$|{JAVA_LEVEL_METHODS}")
                     )
                     ; A message that is built by another call, like String.format("...", x)
                     (method_invocation
-                        object: (identifier) @object-name
+                        object: {JAVA_OBJECT_NAME}
                         name: (identifier) @method-name
                         arguments: [
                             (argument_list . (method_invocation) @message-call)
@@ -4126,12 +4136,13 @@ static JAVA_QUERY: LazyLock<String> = LazyLock::new(|| {
                                 (method_invocation) @message-call)
                         ]
                         (#match? @object-name "{JAVA_LOGGER_OBJECT}")
+                        (#not-match? @object-name "{JAVA_NOT_LOGGER_OBJECT}")
                         (#match? @method-name "^log$|{JAVA_LEVEL_METHODS}")
                     )
                     ; A Supplier for the message, like log.fine(() -> "...") or
                     ; log.log(Level.WARNING, e, () -> "...")
                     (method_invocation
-                        object: (identifier) @object-name
+                        object: {JAVA_OBJECT_NAME}
                         name: (identifier) @method-name
                         arguments: [
                             (argument_list . (lambda_expression
@@ -4148,22 +4159,25 @@ static JAVA_QUERY: LazyLock<String> = LazyLock::new(|| {
                                 body: (method_invocation) @message-call))
                         ]
                         (#match? @object-name "{JAVA_LOGGER_OBJECT}")
+                        (#not-match? @object-name "{JAVA_NOT_LOGGER_OBJECT}")
                         (#match? @method-name "^log$|{JAVA_LEVEL_METHODS}")
                     )
                     ; A message that is a constant, like log.info(Messages.LOG_STARTING, name)
                     (method_invocation
-                        object: (identifier) @object-name
+                        object: {JAVA_OBJECT_NAME}
                         name: (identifier) @method-name
                         arguments: (argument_list . [(identifier) (field_access)] @message-ref)
                         (#match? @object-name "{JAVA_LOGGER_OBJECT}")
+                        (#not-match? @object-name "{JAVA_NOT_LOGGER_OBJECT}")
                         (#match? @method-name "{JAVA_LEVEL_METHODS}")
                     )
                     ; java.util.logging's log(Level, String, ...) with a constant message
                     (method_invocation
-                        object: (identifier) @object-name
+                        object: {JAVA_OBJECT_NAME}
                         name: (identifier) @method-name
                         arguments: (argument_list . (_) . [(identifier) (field_access)] @message-ref)
                         (#match? @object-name "{JAVA_LOGGER_OBJECT}")
+                        (#not-match? @object-name "{JAVA_NOT_LOGGER_OBJECT}")
                         (#eq? @method-name "log")
                     )
                     ; A printf-style format that is a constant, like System.out.printf(FORMAT, x),
@@ -4235,6 +4249,51 @@ static JAVA_QUERY: LazyLock<String> = LazyLock::new(|| {
                             arguments: (argument_list . {JAVA_COMMENTS} . [(string_literal) (binary_expression)] @arguments)
                         )
                         (#not-match? @method-name "{JAVA_NOT_BUILDER_METHODS}")
+                    )
+                "#
+    )
+});
+
+/// The object that a method is called on, or the field that holds it, like the `logger` in
+/// `this.logger.info("...")` or `Main.logger.info("...")`.
+const KOTLIN_OBJECT_NAME: &str =
+    "[(identifier) @object-name (navigation_expression (identifier) @object-name .)]";
+
+static KOTLIN_QUERY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"
+                    (call_expression
+                        (navigation_expression
+                            {KOTLIN_OBJECT_NAME}
+                            (identifier) @method-name)
+                        (value_arguments .
+                            (value_argument . [(string_literal) (binary_expression)] @arguments))
+                        (#match? @object-name "{JAVA_LOGGER_OBJECT}")
+                        (#not-match? @object-name "{JAVA_NOT_LOGGER_OBJECT}")
+                        (#match? @method-name "debug|info|warn|trace|error")
+                    )
+                    ; kotlin-logging's lazy messages, like logger.info {{ "..." }}
+                    (call_expression
+                        (navigation_expression
+                            {KOTLIN_OBJECT_NAME}
+                            (identifier) @method-name)
+                        (annotated_lambda
+                            (lambda_literal [(string_literal) (binary_expression)] @arguments .))
+                        (#match? @object-name "{JAVA_LOGGER_OBJECT}")
+                        (#not-match? @object-name "{JAVA_NOT_LOGGER_OBJECT}")
+                        (#match? @method-name "debug|info|warn|trace|error")
+                    )
+                    ; ... with a throwable, like logger.error(e) {{ "..." }}
+                    (call_expression
+                        (call_expression
+                            (navigation_expression
+                                {KOTLIN_OBJECT_NAME}
+                                (identifier) @method-name))
+                        (annotated_lambda
+                            (lambda_literal [(string_literal) (binary_expression)] @arguments .))
+                        (#match? @object-name "{JAVA_LOGGER_OBJECT}")
+                        (#not-match? @object-name "{JAVA_NOT_LOGGER_OBJECT}")
+                        (#match? @method-name "debug|info|warn|trace|error")
                     )
                 "#
     )
@@ -4640,40 +4699,7 @@ impl SourceLanguage {
                 )
                 "#
             }
-            SourceLanguage::Kotlin => {
-                r#"
-                    (call_expression
-                        (navigation_expression
-                            (identifier) @object-name
-                            (identifier) @method-name)
-                        (value_arguments .
-                            (value_argument . [(string_literal) (binary_expression)] @arguments))
-                        (#match? @object-name "log(ger)?|LOG(GER)?")
-                        (#match? @method-name "debug|info|warn|trace|error")
-                    )
-                    ; kotlin-logging's lazy messages, like logger.info { "..." }
-                    (call_expression
-                        (navigation_expression
-                            (identifier) @object-name
-                            (identifier) @method-name)
-                        (annotated_lambda
-                            (lambda_literal [(string_literal) (binary_expression)] @arguments .))
-                        (#match? @object-name "log(ger)?|LOG(GER)?")
-                        (#match? @method-name "debug|info|warn|trace|error")
-                    )
-                    ; ... with a throwable, like logger.error(e) { "..." }
-                    (call_expression
-                        (call_expression
-                            (navigation_expression
-                                (identifier) @object-name
-                                (identifier) @method-name))
-                        (annotated_lambda
-                            (lambda_literal [(string_literal) (binary_expression)] @arguments .))
-                        (#match? @object-name "log(ger)?|LOG(GER)?")
-                        (#match? @method-name "debug|info|warn|trace|error")
-                    )
-                "#
-            }
+            SourceLanguage::Kotlin => KOTLIN_QUERY.as_str(),
         }
     }
 
@@ -5650,6 +5676,67 @@ fn main() {
             },]
         );
         assert_eq!(src_refs[1].line_no, 4);
+    }
+
+    #[test]
+    fn test_java_logger_in_a_field() {
+        let code = CodeSource::from_string(
+            Path::new("in-mem.java"),
+            r#"
+class Main {
+  void run(String name, int count) {
+    Message.logger.trace("Received: {}, v={}", name, count);
+    this.logger.info("Plain " + name);
+    outer.inner.LOG.warn(String.format("Slow %s", name));
+    this.log.log(Level.FINE, () -> "sending " + name);
+    this.logger.info(Messages.STARTING, name);
+    this.logger.log(Level.WARNING, STOPPING, name);
+    this.names.info("not a logger {}", name);
+    this.names.info(Messages.NOT_LOGGED, name);
+    logger.names.info("not a logger either {}", name);
+    this.dialog.error("not a logger {}", name);
+    errorDialog.error("not a logger {}", name);
+    this.catalog.warn("not a logger {}", name);
+    LOGIN_SERVICE.error("not a logger {}", name);
+    this.loginLogger.info("Login {}", name);
+    klog.info("Kernel {}", name);
+  }
+}
+"#,
+        );
+        let sif = extract_logging(&[code], &ProgressTracker::new())
+            .pop()
+            .unwrap();
+        let found: Vec<(&str, LogLevel, usize)> = sif
+            .log_statements
+            .iter()
+            .filter(|s| s.category == MessageCategory::Log)
+            .map(|s| (s.pattern().as_str(), s.level, s.line_no))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("(?s)^Received: (.*), v=(.*)$", LogLevel::Trace, 4),
+                ("(?s)^Plain (.*)$", LogLevel::Info, 5),
+                ("(?s)^Slow (.*)$", LogLevel::Warn, 6),
+                ("(?s)^sending (.*)$", LogLevel::Debug, 7),
+                ("(?s)^Login (.*)$", LogLevel::Info, 17),
+                ("(?s)^Kernel (.*)$", LogLevel::Info, 18),
+            ]
+        );
+        // The messages that are constants are resolved after extraction.
+        let refs: Vec<(&str, LogLevel, usize)> = sif
+            .message_refs
+            .iter()
+            .map(|r| (r.text.as_str(), r.level, r.line_no))
+            .collect();
+        assert_eq!(
+            refs,
+            vec![
+                ("Messages.STARTING", LogLevel::Info, 8),
+                ("STOPPING", LogLevel::Warn, 9),
+            ]
+        );
     }
 
     const TEST_JAVA_CONCAT_SRC: &str = r#"""
@@ -12204,6 +12291,44 @@ class Server {
                 ("count / 1000.0", "1.5"),
                 ("count", "1500")
             ])
+        );
+    }
+
+    #[test]
+    fn test_kotlin_logger_in_a_field() {
+        let code = CodeSource::from_string(
+            Path::new("in-mem.kt"),
+            r#"
+class Main {
+  fun run(name: String, count: Int) {
+    this.logger.info("This $name")
+    Message.logger.debug("Received: {}, v={}", name, count)
+    outer.inner.LOG.warn { "Slow $name" }
+    this@Main.log.error(e) { "Failed $name" }
+    this.names.info("not a logger $name")
+    logger.names.info("not a logger either $name")
+    this.dialog.error("not a logger $name")
+    loginService.error { "not a logger $name" }
+  }
+}
+"#,
+        );
+        let sif = extract_logging(&[code], &ProgressTracker::new())
+            .pop()
+            .unwrap();
+        let found: Vec<(&str, LogLevel, usize)> = sif
+            .log_statements
+            .iter()
+            .map(|s| (s.pattern().as_str(), s.level, s.line_no))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("(?s)^This (.*)$", LogLevel::Info, 4),
+                ("(?s)^Received: (.*), v=(.*)$", LogLevel::Debug, 5),
+                ("(?s)^Slow (.*)$", LogLevel::Warn, 6),
+                ("(?s)^Failed (.*)$", LogLevel::Error, 7),
+            ]
         );
     }
 
