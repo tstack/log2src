@@ -240,7 +240,7 @@ impl Cache {
 
 /// The revision of what extraction produces, which is bumped whenever that changes.  A cache
 /// database keeps what each revision extracted separately, and only this one's are used.
-pub const CACHE_REVISION: u32 = 83;
+pub const CACHE_REVISION: u32 = 84;
 
 /// A log statement and the file it is in, which has the details shared by all of the
 /// statements in the file.  This is what the matching API returns, and it serializes to a
@@ -4089,8 +4089,9 @@ static RUST_PLACEHOLDER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Other braces in an SLF4J message are literal, so a placeholder cannot contain a `{`.
 /// The names of Java loggers and of their methods that log at a level.  `config` is anchored
-/// since it is part of so many other names, like `loadConfig`.
-const JAVA_LOGGER_OBJECT: &str = "log(ger)?|LOG(GER)?";
+/// since it is part of so many other names, like `loadConfig`.  A capitalized `Log` has to be
+/// the last word of a longer name, like `auditLog`, since `Log` by itself is a class.
+const JAVA_LOGGER_OBJECT: &str = "log(ger)?|LOG(GER)?|[a-z0-9_]Log(ger)?$";
 /// The names that only match `JAVA_LOGGER_OBJECT` because of a word that has "log" in it, like
 /// `errorDialog`, `catalog`, or `loginService`, and not `loginLogger`, which has another "log"
 /// after that word.
@@ -5808,6 +5809,11 @@ class Main {
     LOGIN_SERVICE.error("not a logger {}", name);
     this.loginLogger.info("Login {}", name);
     klog.info("Kernel {}", name);
+    auditLogger.info("Audit {}", name);
+    this.requestLog.warn("Request {}", name);
+    dialogLog.info("Dialog {}", name);
+    userLogService.error("not a logger {}", name);
+    Log.info("not a logger {}", name);
   }
 }
 "#,
@@ -5830,6 +5836,9 @@ class Main {
                 ("(?s)^sending (.*)$", LogLevel::Debug, 7),
                 ("(?s)^Login (.*)$", LogLevel::Info, 17),
                 ("(?s)^Kernel (.*)$", LogLevel::Info, 18),
+                ("(?s)^Audit (.*)$", LogLevel::Info, 19),
+                ("(?s)^Request (.*)$", LogLevel::Warn, 20),
+                ("(?s)^Dialog (.*)$", LogLevel::Info, 21),
             ]
         );
         // The messages that are constants are resolved after extraction.
@@ -12452,6 +12461,8 @@ class Main {
     logger.names.info("not a logger either $name")
     this.dialog.error("not a logger $name")
     loginService.error { "not a logger $name" }
+    auditLogger.info { "Audit $name" }
+    this.requestLog.warn("Request $name")
   }
 }
 "#,
@@ -12471,6 +12482,8 @@ class Main {
                 ("(?s)^Received: (.*), v=(.*)$", LogLevel::Debug, 5),
                 ("(?s)^Slow (.*)$", LogLevel::Warn, 6),
                 ("(?s)^Failed (.*)$", LogLevel::Error, 7),
+                ("(?s)^Audit (.*)$", LogLevel::Info, 12),
+                ("(?s)^Request (.*)$", LogLevel::Warn, 13),
             ]
         );
     }
