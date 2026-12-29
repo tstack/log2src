@@ -840,13 +840,13 @@ mod tests {
     fn test_recheck_header() {
         let temp_dir = tempfile::tempdir().unwrap();
         let root = temp_dir.path();
-        write(root, "a.rs", "    info!(\"{}: {}\", a, b);\n");
+        write(root, "a.rs", "    info!(\"{} ready{}\", a, b);\n");
         let mut matcher = LogMatcher::new();
         matcher.add_root(root).unwrap();
         let first = scan(&mut matcher);
         let lines = [
             "2026-12-18T23:35:56Z:INFO:pool ready in 3ms: ok",
-            "2026-12-18T23:35:56Z:INFO:other: thing",
+            "2026-12-18T23:35:56Z:INFO:other ready: thing",
         ];
         let log_ref = |line: &'static str| {
             let body_start = line.find(":INFO:").unwrap() + ":INFO:".len();

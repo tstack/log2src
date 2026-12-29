@@ -240,7 +240,7 @@ impl Cache {
 
 /// The revision of what extraction produces, which is bumped whenever that changes.  A cache
 /// database keeps what each revision extracted separately, and only this one's are used.
-pub const CACHE_REVISION: u32 = 77;
+pub const CACHE_REVISION: u32 = 79;
 
 /// A log statement and the file it is in, which has the details shared by all of the
 /// statements in the file.  This is what the matching API returns, and it serializes to a
@@ -1500,7 +1500,7 @@ impl SourceTree {
             })
             .filter(|src_ref| fallback || src_ref.category == MessageCategory::Log)
             .sorted_by(|lhs, rhs| compare_candidates(lhs, rhs, Some(lineno), log_ref.level()));
-        let found = first_match_full(candidates, body, Some(lineno), |src_ref| src_ref.stmt);
+        let found = first_match_full(candidates, body, Some(lineno), true, |src_ref| src_ref.stmt);
         if found.is_some() {
             match_stats::record_line_cache_hit();
         }
@@ -1557,7 +1557,13 @@ impl SourceTree {
         debug_assert!(candidates.is_sorted_by(|lhs, rhs| {
             compare_candidates(&lhs.1, &rhs.1, lineno, level) != Ordering::Greater
         }));
-        first_match_full(candidates, body, lineno, |(_, src_ref)| src_ref.stmt)
+        first_match_full(
+            candidates,
+            body,
+            lineno,
+            log_ref.has_file(),
+            |(_, src_ref)| src_ref.stmt,
+        )
     }
 
     /// The prefilter for matching all of a log message, which is built if it has not been yet.
@@ -2140,13 +2146,16 @@ fn explains_after_header(stmt: &Statement, literal: Quality, body: &str) -> bool
 /// searched when nothing in an earlier tier matched, even with an empty value.  Statements that
 /// are not `Log` need [`MIN_FALLBACK_QUALITY`], since there are a lot of them, like
 /// `format!("{}/{}", dir, name)`, and they would match lines that are not from this source.
+/// `in_file` says if the log message has a file name, which the candidates are limited to, see
+/// [`can_match()`].
 fn first_match<'a, T>(
     candidates: impl IntoIterator<Item = T>,
     body: &str,
     lineno: Option<usize>,
+    in_file: bool,
     src_ref: impl Fn(&T) -> &'a Statement,
 ) -> Option<T> {
-    first_match_full(candidates, body, lineno, src_ref).map(|(candidate, _)| candidate)
+    first_match_full(candidates, body, lineno, in_file, src_ref).map(|(candidate, _)| candidate)
 }
 
 /// [`first_match`], and whether the candidate matched without an empty value, so the choice can
@@ -2156,9 +2165,10 @@ fn first_match_full<'a, T>(
     candidates: impl IntoIterator<Item = T>,
     body: &str,
     lineno: Option<usize>,
+    in_file: bool,
     src_ref: impl Fn(&T) -> &'a Statement,
 ) -> Option<(T, bool)> {
-    choose_match(candidates, lineno, &src_ref, |candidate| {
+    choose_match(candidates, lineno, in_file, &src_ref, |candidate| {
         let stmt = src_ref(candidate);
         match_stats::record_pattern_check();
         // A statement whose values do not look like the kinds in its format string, like a
@@ -2174,6 +2184,7 @@ fn first_match_full<'a, T>(
 fn choose_match<'a, T>(
     candidates: impl IntoIterator<Item = T>,
     lineno: Option<usize>,
+    in_file: bool,
     src_ref: impl Fn(&T) -> &'a Statement,
     mut matches: impl FnMut(&T) -> Option<bool>,
 ) -> Option<(T, bool)> {
@@ -2185,7 +2196,7 @@ fn choose_match<'a, T>(
         }) {
             break;
         }
-        if stmt.category != MessageCategory::Log && !has_fallback_quality(stmt) {
+        if !can_match(stmt, in_file) {
             continue;
         }
         let Some(without_empty_values) = matches(&candidate) else {
@@ -2219,6 +2230,19 @@ const MIN_FALLBACK_ALNUM: usize = 3;
 /// [`MIN_FALLBACK_QUALITY`] and [`MIN_FALLBACK_ALNUM`].
 fn has_fallback_quality(stmt: &Statement) -> bool {
     stmt.quality.total() >= MIN_FALLBACK_QUALITY && stmt.quality.alnum >= MIN_FALLBACK_ALNUM
+}
+
+/// Check if a statement says enough to be matched to a log message.  A logging call that only
+/// joins values with punctuation, like `log.info("%s: %s", a, b)`, matches nearly any text, like a
+/// thread dump from a library, so it is only used for a message with the name of its file, which
+/// is what `in_file` says.  The line number is not checked, since the log can be from another
+/// version of the source.  One without any values, like a `"-----"` separator, only matches
+/// itself.
+fn can_match(stmt: &Statement, in_file: bool) -> bool {
+    if stmt.category != MessageCategory::Log {
+        return has_fallback_quality(stmt);
+    }
+    stmt.quality.alnum > 0 || stmt.kinds.is_empty() || in_file
 }
 
 /// Check if a statement could have written the header of a log message, see
@@ -3747,6 +3771,7 @@ impl LogMatcher {
         let best = choose_match(
             candidates,
             lineno,
+            log_ref.has_file(),
             |(src_ref, _)| src_ref.stmt,
             |(_, without_empty_values)| Some(*without_empty_values),
         )
@@ -4909,6 +4934,11 @@ fn is_java_exception(line: &str) -> bool {
 }
 
 impl<'a> LogRef<'a> {
+    /// True if the message has the name of the source file it is from.
+    fn has_file(&self) -> bool {
+        self.details.is_some_and(|details| details.file.is_some())
+    }
+
     /// The file name and line number of the log statement, if the message has both.
     fn file_and_line(self) -> Option<(&'a str, usize)> {
         match self.details {
@@ -4960,7 +4990,13 @@ pub fn link_to_source<'a>(log_ref: &LogRef, sif: &'a StatementsInFile) -> Option
     let candidates = sif
         .statements()
         .sorted_by(|lhs, rhs| compare_candidates(lhs, rhs, None, log_ref.level()));
-    first_match(candidates, log_ref.body(), None, |src_ref| src_ref.stmt)
+    first_match(
+        candidates,
+        log_ref.body(),
+        None,
+        log_ref.has_file(),
+        |src_ref| src_ref.stmt,
+    )
 }
 
 pub fn lookup_source<'a>(
@@ -5690,6 +5726,76 @@ class Main {
                     ambiguous: false,
                 },
             ]
+        );
+    }
+
+    /// The message is in a local variable, or starts with one.
+    #[test]
+    fn test_java_local_messages() {
+        let code = CodeSource::from_string(
+            Path::new("in-mem.java"),
+            r#"
+class Main {
+  void run(String label, String id, Task task, boolean ok) {
+    final var msg = String.format("No feeds from %s (%2$s)", label, getId());
+    log.debug(msg + ": " + task);
+    if (ok) {
+      String text = "user " + label;
+      final String both = text + " left";
+      run(() -> { log.info(both); });
+    }
+    String done = "done {}".formatted(id);
+    log.warn(done + " after {}", task);
+    String changed = "first " + id;
+    changed = "second " + id;
+    log.info(changed + ": " + task);
+    log.info(changed);
+    String unknown = task.toString();
+    log.info(unknown);
+    String error = "cannot start " + id;
+    throw new IllegalStateException(error + ": " + task);
+  }
+  void other(String msg) {
+    log.info(msg);
+    log.info(msg, "a literal");
+  }
+}
+"#,
+        );
+        let sif = extract_logging(&[code], &ProgressTracker::new())
+            .pop()
+            .unwrap();
+        let found: Vec<(&str, usize, LogLevel)> = sif
+            .log_statements
+            .iter()
+            .map(|s| (s.pattern().as_str(), s.line_no, s.level))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (
+                    r"(?s)^No feeds from (.*) \((.*)\): (.*)$",
+                    5,
+                    LogLevel::Debug
+                ),
+                (r"(?s)^user (.*) left$", 9, LogLevel::Info),
+                (r"(?s)^done \{\} after (.*)$", 12, LogLevel::Warn),
+                // The variable could be either text.
+                (r"(?s)^(.*): (.*)$", 15, LogLevel::Info),
+                (r"(?s)^cannot start (.*): (.*)$", 20, LogLevel::Unknown),
+                // The variable in front is read as a marker.
+                (r"(?s)^a literal$", 24, LogLevel::Info),
+            ]
+        );
+        let line = "No feeds from plex (n1): Task{x: 1}";
+        let log_ref = LogRefBuilder::new().with_body(Some(line)).build(line);
+        let values: Vec<(String, String)> = extract_variables(&log_ref, &sif.log_statements[0])
+            .into_iter()
+            .map(|pair| (pair.expr, pair.value))
+            .collect();
+        assert_eq!(
+            values,
+            pairs(&[("label", "plex"), ("getId()", "n1"), ("task", "Task{x: 1}")])
         );
     }
 
@@ -8019,7 +8125,7 @@ void report(const char *first, const char *second) {
             temp_dir.path().join("dev.c"),
             r#"void show(struct device *dev, const char *a, const char *b, int n)
 {
-    printk(KERN_ERR "%s: %s\n", a, b);
+    printk(KERN_ERR "%s: Power %s\n", a, b);
     printk(KERN_INFO "New USB device found, idVendor=%04x\n", n);
 }
 "#,
@@ -8083,7 +8189,7 @@ void report(const char *first, const char *second) {
         fs::write(
             temp_dir.path().join("hub.rs"),
             r#"fn announce(dev: &str, mfr: u32) {
-    warn!("{}: {}", dev, mfr);
+    warn!("{}: New {}", dev, mfr);
     info!("New USB device strings: Mfr={}", mfr);
 }
 "#,
@@ -8112,7 +8218,7 @@ void report(const char *first, const char *second) {
         );
         // A line that is mostly explained by a generic statement keeps it.
         assert_eq!(
-            matched("usb 1-5: 3"),
+            matched("usb 1-5: New 3"),
             Some((
                 2,
                 vec![
@@ -8370,15 +8476,59 @@ static void announce(int dev, const char *product)
                 .count(),
             0
         );
-        // A message from the statement without the call is still matched to it as is.
+        // A message from the statement without the call is still matched to it as is, when it
+        // has the file name, since `"%s: %s"` could be from anywhere, see `can_match()`.
         let msg = "Serial: 1234";
         let log_ref = LogRefBuilder::new().with_body(Some(msg)).build(msg);
+        assert!(matcher.match_statement(&log_ref, false).is_none());
+        let log_ref = LogRefBuilder::new()
+            .with_file(Some("hub.c"))
+            .with_body(Some(msg))
+            .build(msg);
         let src_ref = matcher
             .match_log_statement(&log_ref, &LogMatchOptions::default())
             .and_then(|mapping| mapping.src_ref)
             .unwrap();
         assert_eq!(src_ref.line_no, 3);
         assert!(src_ref.call_chain.is_empty());
+    }
+
+    /// A known gap, so remove the `should_panic` when it is fixed.  The Linux kernel logs values
+    /// joined with only punctuation, and when the label is not a literal in the calls of the
+    /// function, unlike in [`test_match_through_call_chain`], there is no text to go by.
+    /// These matched until `can_match()` started to need a letter or a digit, or the file name,
+    /// since the same format also matched every message with a `: ` from code that is not in the
+    /// tree, like the ones in [`test_punctuation_needs_file_name`], which should stay unmatched.
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn test_match_linux_punctuation_format_xfail() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            temp_dir.path().join("hub.c"),
+            r#"static void show_string(struct usb_device *udev, char *id, char *string)
+{
+	printk(KERN_INFO "%s: %s\n", id, string);
+}
+
+static void show_all(struct usb_device *udev, struct usb_string *str)
+{
+	show_string(udev, str->id, str->s);
+}
+"#,
+        )
+        .unwrap();
+        let matcher = matcher_for(temp_dir.path());
+        let lines: Vec<Option<usize>> = ["Serial: 1234", "usb 1-5: Serial: 1234"]
+            .iter()
+            .map(|msg| {
+                let log_ref = LogRefBuilder::new().with_body(Some(msg)).build(msg);
+                matcher
+                    .match_statement(&log_ref, false)
+                    .and_then(|found| matcher.statement(found.id))
+                    .map(|src_ref| src_ref.line_no)
+            })
+            .collect();
+        assert_eq!(lines, vec![Some(3), Some(3)]);
     }
 
     #[test]
@@ -10169,6 +10319,121 @@ def main(port, path, name, n, x):
                 "user bob has 3 items"
             ),
             pairs(&[("name", "bob"), ("n", "3")])
+        );
+    }
+
+    /// A message that starts with a variable that was set to the rest of its text.
+    #[test]
+    fn test_python_followed_concatenation() {
+        let code = CodeSource::from_string(
+            Path::new("in-mem.py"),
+            r#"
+def check(a, b, msg):
+    log.error(msg + ": early %s", a)
+    if a:
+        msg = "Daily limit is %d" % a
+        log.error(msg + " : %s", b)
+    if b:
+        msg = "Concurrent limit is " + str(b)
+        log.error(msg + " : %s", b)
+    log.error(msg + " : either %s", b)
+    for x in b:
+        text = "first "
+        for y in x:
+            log.info(text + "inner %s", y)
+            text = "next "
+    prefix = "[main] "
+    where = prefix + "at "
+    raise ValueError(where + str(a))
+"#,
+        );
+        let sif = extract_logging(&[code], &ProgressTracker::new())
+            .pop()
+            .unwrap();
+        let mut found: Vec<(usize, &str)> = sif
+            .log_statements
+            .iter()
+            .filter(|s| s.call_name.is_some())
+            .map(|s| (s.line_no, s.pattern().as_str()))
+            .collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            vec![
+                (3, r"(?s)^(.*): early (.*)$"),
+                (6, r"(?s)^Daily limit is (.*) : (.*)$"),
+                (9, r"(?s)^Concurrent limit is (.*) : (.*)$"),
+                (10, r"(?s)^(.*) : either (.*)$"),
+                (14, r"(?s)^(.*)inner (.*)$"),
+                (18, r"(?s)^\[main\] at (.*)$"),
+            ]
+        );
+    }
+
+    /// Following a long chain of variables stops after a few, and takes no time.
+    #[test]
+    fn test_python_followed_chain() {
+        let mut source = String::from("def check(a):\n    m0 = \"start \" + a\n");
+        for i in 1..=60 {
+            source.push_str(&format!("    m{i} = m{} + \" p{i}\"\n", i - 1));
+        }
+        source.push_str("    log.error(m60 + \" end\")\n");
+        source.push_str("    log.error(m2 + \" early\")\n");
+        let code = CodeSource::from_string(Path::new("in-mem.py"), &source);
+        let sif = extract_logging(&[code], &ProgressTracker::new())
+            .pop()
+            .unwrap();
+        let found: Vec<&str> = sif
+            .log_statements
+            .iter()
+            .filter(|s| s.call_name.is_some())
+            .map(|s| s.pattern().as_str())
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                r"(?s)^(.*) p57 p58 p59 p60 end$",
+                r"(?s)^start (.*) p1 p2 early$",
+            ]
+        );
+    }
+
+    /// A variable that is a value for the message of a logging call is not a message.
+    #[test]
+    fn test_python_log_values() {
+        let code = CodeSource::from_string(
+            Path::new("in-mem.py"),
+            r#"
+def export(label, ruuid, date, n):
+    name = "%s-%s-%s" % (label, ruuid, date)
+    log.info("Creating export of %s: %s", ruuid, name)
+    path = "/tmp/%s.zip" % name
+    key = "%s/%s" % (label, ruuid)
+    log.info("Exported", key=key)
+    log.log(logging.INFO, "Writing %s", path)
+    text = "wrote %s" % path
+    log.log(logging.INFO, text)
+    detail = "%s rows left" % n
+    log_error(n, detail)
+"#,
+        );
+        let sif = extract_logging(&[code], &ProgressTracker::new())
+            .pop()
+            .unwrap();
+        let summary: Vec<(&str, usize)> = sif
+            .log_statements
+            .iter()
+            .map(|s| (s.pattern().as_str(), s.line_no))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (r"(?s)^Creating export of (.*): (.*)$", 4),
+                (r"(?s)^Exported$", 7),
+                (r"(?s)^Writing (.*)$", 8),
+                (r"(?s)^wrote (.*)$", 9),
+                (r"(?s)^(.*) rows left$", 11),
+            ]
         );
     }
 
@@ -13596,6 +13861,45 @@ fn main() {
             link_to_source(&log_ref, &sif).map(|src_ref| src_ref.line_no),
             Some(4)
         );
+    }
+
+    #[test]
+    fn test_punctuation_needs_file_name() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            temp_dir.path().join("main.rs"),
+            r#"
+fn main() {
+    info!("{}: {}", a, b);
+    info!("--------");
+    info!("{}-{} done", a, b);
+}
+"#,
+        )
+        .unwrap();
+        let matcher = matcher_for(temp_dir.path());
+        let best = |line: &str, file: Option<&str>, lineno: Option<usize>| {
+            let log_ref = LogRefBuilder::new()
+                .with_file(file)
+                .with_lineno(lineno)
+                .with_body(Some(line))
+                .build(line);
+            matcher
+                .match_statement(&log_ref, false)
+                .and_then(|found| matcher.statement(found.id))
+                .map(|src_ref| src_ref.line_no)
+        };
+        let msg = "JDBC URL: jdbc:x";
+        assert_eq!(best(msg, None, None), None);
+        // A line number without a file name could be from any file.
+        assert_eq!(best(msg, None, Some(3)), None);
+        assert_eq!(best(msg, Some("Other.java"), Some(3)), None);
+        assert_eq!(best(msg, Some("main.rs"), None), Some(3));
+        assert_eq!(best(msg, Some("main.rs"), Some(3)), Some(3));
+        // The log can be from another version of the file, where the statement is elsewhere.
+        assert_eq!(best(msg, Some("main.rs"), Some(50)), Some(3));
+        assert_eq!(best("--------", None, None), Some(4));
+        assert_eq!(best("a-b done", None, None), Some(5));
     }
 
     #[test]

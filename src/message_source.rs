@@ -606,6 +606,7 @@ impl<'s> Finder<'s> {
                 retval.iter().copied().enumerate(),
                 text,
                 None,
+                false,
                 |candidate: &(usize, StatementRef<'s>)| candidate.1.stmt,
             );
             if let Some((index, _)) = best {

@@ -676,10 +676,19 @@ impl<'a> SourceQuery<'a> {
                 if query.capture_names()[capture.index as usize] == "message-ref" {
                     // A log message that is a constant defined elsewhere, like
                     // `log.info(Messages.LOG_STARTING, name)`.
-                    if !self.is_message_ref(child) {
+                    if self.is_message_ref(child) {
+                        kind = "message_ref";
+                    } else if let Some(pieces) = self
+                        .java_followed_pieces(child)
+                        .filter(|_| !self.is_before_message(child))
+                    {
+                        // Or in a local variable, like `log.info(msg)`.
+                        (concat_pattern, concat_args, concat_parts) =
+                            self.java_followed_pattern(pieces);
+                        kind = "binary_expression";
+                    } else {
                         break;
                     }
-                    kind = "message_ref";
                 }
                 if query.capture_names()[capture.index as usize] == "printf-ref" {
                     // The format of a printf-style call that is a constant, like
@@ -822,7 +831,23 @@ impl<'a> SourceQuery<'a> {
                             // or used for a message.
                             break;
                         }
-                        if child.kind() == "binary_expression" {
+                        // The variables of a printf-style format are values, not more of it.
+                        let followed = (child.kind() == "binary_expression"
+                            && self.source_language == SourceLanguage::Java
+                            && !printf
+                            && (call_name
+                                .as_deref()
+                                .is_some_and(MessageCategory::is_exception_call)
+                                || Self::has_level(
+                                    call_name.as_deref(),
+                                    leading_args.get_or_insert_with(|| self.leading_args(outer)),
+                                )))
+                        .then(|| self.java_followed_pieces(child))
+                        .flatten();
+                        if let Some(pieces) = followed {
+                            (concat_pattern, concat_args, concat_parts) =
+                                self.java_followed_pattern(pieces);
+                        } else if child.kind() == "binary_expression" {
                             let concat = match self.source_language {
                                 SourceLanguage::Kotlin => self.kotlin_concat_pattern(child),
                                 _ => self.concat_pattern(child),
@@ -1314,6 +1339,28 @@ impl<'a> SourceQuery<'a> {
         }
     }
 
+    /// Check if an argument of a Python logging call can be its message, instead of a value for
+    /// the message in front of it, like the `name` in `log.info("Exported %s", name)`.  The
+    /// methods of `logging` take the message first, or after the level for `log()`.  Any other
+    /// function that logs, like `log_error(code, msg)`, can take it anywhere.
+    fn is_python_log_message(arg: Node, call_name: &str) -> bool {
+        let last_position = match call_name.rsplit('.').next().unwrap_or(call_name) {
+            "debug" | "info" | "warning" | "warn" | "error" | "exception" | "critical"
+            | "fatal" | "trace" => 0,
+            "log" => 1,
+            _ => return true,
+        };
+        let mut position = 0;
+        let mut prev = arg.prev_named_sibling();
+        while let Some(node) = prev {
+            if node.kind() != "comment" {
+                position += 1;
+            }
+            prev = node.prev_named_sibling();
+        }
+        position <= last_position
+    }
+
     /// How a read of a Python message variable uses it, with a rank for how likely it is to
     /// be shown, lowest first, see [`Self::python_message_var_use`].
     fn python_var_use_rank(&self, node: Node<'a>, message_name: bool) -> Option<(u8, VarUse<'a>)> {
@@ -1366,7 +1413,16 @@ impl<'a> SourceQuery<'a> {
             let call_name = self
                 .special_call_name(function)
                 .unwrap_or_else(|| self.source[function.byte_range()].to_string());
-            let rank = if Self::has_level(Some(&call_name), &self.leading_args(arg)) {
+            let is_logging = Self::has_level(Some(&call_name), &self.leading_args(arg));
+            if is_logging
+                && !match keyword {
+                    Some(keyword) => Self::is_python_message_name(keyword),
+                    None => Self::is_python_log_message(arg, &call_name),
+                }
+            {
+                return None;
+            }
+            let rank = if is_logging {
                 0
             } else if MessageCategory::is_exception_call(&call_name) {
                 1
@@ -2200,10 +2256,154 @@ impl<'a> SourceQuery<'a> {
             && name
                 .chars()
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-        let next_is_literal = node
-            .next_named_sibling()
-            .is_some_and(|next| self.is_message_like(next));
-        is_constant_name && !next_is_literal
+        is_constant_name && !self.is_before_message(node)
+    }
+
+    /// Check if an argument is followed by one that looks like a message, like the marker in
+    /// `log.info(AUDIT, "...")`.
+    fn is_before_message(&self, node: Node<'a>) -> bool {
+        node.next_named_sibling()
+            .is_some_and(|next| self.is_message_like(next))
+    }
+
+    /// The pieces of a Java message with the local variables among them replaced by the text
+    /// they were set to, like the `msg` in `log.debug(msg + ": " + task)` after
+    /// `var msg = String.format("No feeds from %s", label)`.  Without that, a message like this
+    /// one has no text of its own and matches anything with a `: ` in it.  Returns None if
+    /// there is no such variable.
+    fn java_followed_pieces(&self, node: Node<'a>) -> Option<Vec<ConcatPiece<'a>>> {
+        if self.source_language != SourceLanguage::Java {
+            return None;
+        }
+        let mut pieces = vec![];
+        self.flatten_concat(node, &mut pieces);
+        self.follow_java_locals(pieces, 0)
+    }
+
+    /// The most variables to go through for the text of one, like the `prefix` in
+    /// `var msg = prefix + name`, in Java and Python.
+    const MAX_FOLLOWED: usize = 4;
+
+    /// Replace the local variables in `pieces`, see [`Self::java_followed_pieces()`].
+    fn follow_java_locals(
+        &self,
+        pieces: Vec<ConcatPiece<'a>>,
+        depth: usize,
+    ) -> Option<Vec<ConcatPiece<'a>>> {
+        let mut followed = false;
+        let mut retval = vec![];
+        for piece in pieces {
+            let text = match &piece {
+                ConcatPiece::Expr(expr) if depth < Self::MAX_FOLLOWED => self
+                    .java_local_value(*expr)
+                    .and_then(|value| self.java_text_pieces(value, depth + 1)),
+                _ => None,
+            };
+            match text {
+                Some(text) => {
+                    followed = true;
+                    retval.extend(text);
+                }
+                None => retval.push(piece),
+            }
+        }
+        followed.then_some(retval)
+    }
+
+    /// The pieces of the text that a Java variable is set to: a string-literal, a
+    /// concatenation, or a `String.format("...", x)` or `"...".formatted(x)`.  Returns None if
+    /// none of it is literal text.
+    fn java_text_pieces(&self, mut value: Node<'a>, depth: usize) -> Option<Vec<ConcatPiece<'a>>> {
+        while value.kind() == "parenthesized_expression" {
+            value = value.named_child(0)?;
+        }
+        if value.kind() == "method_invocation" {
+            return self.java_format_pieces(value);
+        }
+        let mut pieces = vec![];
+        let has_text = self.flatten_concat(value, &mut pieces);
+        self.follow_java_locals(pieces.clone(), depth)
+            .or_else(|| has_text.then_some(pieces))
+    }
+
+    /// The pieces of the text made by a Java `String.format("...", x)` or `"...".formatted(x)`.
+    fn java_format_pieces(&self, call: Node<'a>) -> Option<Vec<ConcatPiece<'a>>> {
+        let name = &self.source[call.child_by_field_name("name")?.byte_range()];
+        let (format, mut next) = if name == "formatted" {
+            let arguments = call.child_by_field_name("arguments")?;
+            (
+                call.child_by_field_name("object")?,
+                arguments.named_child(0),
+            )
+        } else {
+            let wrapped = self
+                .unwrap_message_call(call)
+                .filter(|wrapped| wrapped.printf)?;
+            (wrapped.literal, wrapped.args_anchor.next_named_sibling())
+        };
+        let mut values = vec![];
+        while let Some(value) = next {
+            if !value.kind().contains("comment") {
+                values.push(value);
+            }
+            next = value.next_named_sibling();
+        }
+        let (pattern, args) = printf_to_placeholders(&self.java_literal_value(format)?);
+        // Any other brace is escaped, so these are only the conversions.
+        let mut texts = pattern.split("{}");
+        let mut pieces = vec![ConcatPiece::Literal(Cow::Owned(texts.next()?.to_string()))];
+        for (text, (arg, _)) in texts.zip(args) {
+            let FormatArgument::Positional(index) = arg else {
+                return None;
+            };
+            pieces.push(ConcatPiece::Expr(*values.get(index)?));
+            pieces.push(ConcatPiece::Literal(Cow::Owned(text.to_string())));
+        }
+        Some(pieces)
+    }
+
+    /// What a Java local variable is set to where it is declared, if that is the only place.
+    fn java_local_value(&self, var: Node<'a>) -> Option<Node<'a>> {
+        if var.kind() != "identifier" {
+            return None;
+        }
+        let name = &self.source[var.byte_range()];
+        let mut curr = var;
+        while let Some(parent) = curr.parent().filter(|parent| parent.kind() != "class_body") {
+            let mut prev = curr.prev_named_sibling();
+            while let Some(node) = prev {
+                if node.kind() == "local_variable_declaration" {
+                    let mut cursor = node.walk();
+                    let declarator = node
+                        .children_by_field_name("declarator", &mut cursor)
+                        .find(|declarator| self.field_text(*declarator, "name") == Some(name));
+                    if let Some(declarator) = declarator {
+                        let mut assigned = false;
+                        Self::visit(parent, &mut |node| {
+                            assigned |= node.kind() == "assignment_expression"
+                                && self.field_text(node, "left") == Some(name);
+                        });
+                        return declarator
+                            .child_by_field_name("value")
+                            .filter(|_| !assigned);
+                    }
+                }
+                prev = node.prev_named_sibling();
+            }
+            curr = parent;
+        }
+        None
+    }
+
+    /// The pattern, its arguments, and, if any of them could be a constant, the pieces, for the
+    /// message in [`Self::java_followed_pieces()`].
+    fn java_followed_pattern(
+        &self,
+        pieces: Vec<ConcatPiece<'a>>,
+    ) -> (Option<String>, Vec<Arg>, Vec<ConcatPart>) {
+        let parts = self.concat_parts(pieces);
+        let (pattern, args) = concat_parts_pattern(self.source_language, &parts);
+        (Some(pattern), args, Self::with_constant(parts))
     }
 
     /// Get the value of a Java string-literal or concatenation of string-literals, like the
@@ -2502,10 +2702,21 @@ impl<'a> SourceQuery<'a> {
     /// `"user %s" % name`, `"user " + name`, or `"user {}".format(name)`.  The expressions
     /// are the arguments of the placeholders.  Returns None for anything else, like arithmetic.
     fn python_expr_pattern(&self, node: Node, format_args: bool) -> Option<(String, Vec<Arg>)> {
+        self.python_followed_pattern(node, format_args, 0)
+    }
+
+    /// [`Self::python_expr_pattern()`] for the value of a variable that was found by following
+    /// `depth` of them, see [`Self::MAX_FOLLOWED`].
+    fn python_followed_pattern(
+        &self,
+        node: Node,
+        format_args: bool,
+        depth: usize,
+    ) -> Option<(String, Vec<Arg>)> {
         match node.kind() {
             "binary_operator" => match node.child_by_field_name("operator")?.kind() {
                 "%" => self.python_percent_pattern(node, format_args),
-                "+" => self.python_concat_pattern(node, format_args),
+                "+" => self.python_concat_pattern(node, format_args, depth),
                 _ => None,
             },
             "call" => self.python_format_pattern(node, format_args),
@@ -2679,9 +2890,92 @@ impl<'a> SourceQuery<'a> {
         Some((pattern, args))
     }
 
-    /// Convert `"user " + name + " logged in"` into a pattern.
-    fn python_concat_pattern(&self, node: Node, format_args: bool) -> Option<(String, Vec<Arg>)> {
-        let mut operands = vec![];
+    /// What a Python local variable is set to when `var` reads it, like the `msg` in
+    /// `log.error(msg + ": %s", x)` after `msg = "limit is %d" % limit`.  This is the closest
+    /// assignment in front of it that always runs, so a variable that is set again in each `if`
+    /// can be followed.  Returns None if some code in between only sets it sometimes.
+    fn python_local_value<'t>(&self, var: Node<'t>) -> Option<Node<'t>> {
+        if var.kind() != "identifier" {
+            return None;
+        }
+        let name = &self.source[var.byte_range()];
+        let sets_var = |node: Node| {
+            let mut found = false;
+            Self::visit(node, &mut |node| {
+                found |= node.kind() == "identifier"
+                    && &self.source[node.byte_range()] == name
+                    && self.is_python_target(node);
+            });
+            found
+        };
+        let mut curr = var;
+        while let Some(parent) = curr.parent() {
+            if matches!(
+                parent.kind(),
+                "function_definition" | "lambda" | "class_definition"
+            ) {
+                return None;
+            }
+            let mut prev = curr.prev_named_sibling();
+            while let Some(node) = prev {
+                let assignment = node
+                    .named_child(0)
+                    .filter(|_| node.kind() == "expression_statement")
+                    .filter(|child| {
+                        child.kind() == "assignment"
+                            && self.field_text(*child, "left") == Some(name)
+                    });
+                if let Some(assignment) = assignment {
+                    return assignment.child_by_field_name("right");
+                }
+                if sets_var(node) {
+                    return None;
+                }
+                prev = node.prev_named_sibling();
+            }
+            // The rest of a loop's body can set it for the next time around.
+            if matches!(parent.kind(), "for_statement" | "while_statement") && sets_var(parent) {
+                return None;
+            }
+            curr = parent;
+        }
+        None
+    }
+
+    /// Check if a Python name is being set, by an assignment, a loop, `with ... as`, etc.
+    fn is_python_target(&self, node: Node) -> bool {
+        let mut curr = node;
+        while let Some(parent) = curr.parent() {
+            match parent.kind() {
+                "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
+                    return parent.child_by_field_name("left") == Some(curr);
+                }
+                "named_expression" => return parent.child_by_field_name("name") == Some(curr),
+                "as_pattern_target" | "delete_statement" | "global_statement"
+                | "nonlocal_statement" => return true,
+                // The names in `a, (b, *c) = ...`.
+                "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern" => {
+                    curr = parent;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Convert `"user " + name + " logged in"` into a pattern.  A local variable that is set to
+    /// a message, see [`Self::python_local_value()`], is replaced by it.
+    fn python_concat_pattern(
+        &self,
+        node: Node,
+        format_args: bool,
+        depth: usize,
+    ) -> Option<(String, Vec<Arg>)> {
+        let mut pattern = String::new();
+        let mut args = Vec::new();
+        let mut has_text = false;
+        let mut interpolated = false;
+        // The operands are popped from left to right.
         let mut pending = vec![node];
         while let Some(curr) = pending.pop() {
             let is_plus = curr.kind() == "binary_operator"
@@ -2691,34 +2985,38 @@ impl<'a> SourceQuery<'a> {
             if is_plus {
                 pending.push(curr.child_by_field_name("right")?);
                 pending.push(curr.child_by_field_name("left")?);
-            } else {
-                operands.push(curr);
+                continue;
             }
-        }
-        if !operands.iter().any(|n| Self::is_python_string(*n)) {
-            return None;
-        }
-        let mut pattern = String::new();
-        let mut args = Vec::new();
-        let mut interpolated = false;
-        for operand in operands {
-            if Self::is_python_string(operand) {
-                let (piece, piece_args, piece_interpolated) =
-                    self.python_template(operand, format_args);
+            // The pattern of a string, or of something formatted, like the `"b %s" % x` in
+            // `"a " + "b %s" % x`, and whether it has any formatting.
+            let text_pattern = |operand: Node, depth: usize| {
+                if Self::is_python_string(operand) {
+                    Some(self.python_template(operand, format_args))
+                } else {
+                    self.python_followed_pattern(operand, format_args, depth)
+                        .map(|(piece, piece_args)| (piece, piece_args, true))
+                }
+            };
+            // The value's pattern is only made once, since it can have variables to follow too.
+            let followed = (depth < Self::MAX_FOLLOWED)
+                .then(|| self.python_local_value(curr))
+                .flatten()
+                .and_then(|value| text_pattern(Self::python_unparenthesize(value), depth + 1));
+            has_text |= followed.is_some() || Self::is_python_string(curr);
+            if let Some((piece, piece_args, piece_interpolated)) =
+                followed.or_else(|| text_pattern(curr, depth))
+            {
                 pattern.push_str(&piece);
                 args.extend(piece_args);
                 interpolated |= piece_interpolated;
-            } else if let Some((piece, piece_args)) = self.python_expr_pattern(operand, format_args)
-            {
-                // A formatted operand, like the `"b %s" % x` in `"a " + "b %s" % x`.
-                pattern.push_str(&piece);
-                args.extend(piece_args);
-                interpolated = true;
             } else {
                 pattern.push_str("%s");
-                args.push((self.python_arg(operand), self.value_kind(operand)));
+                args.push((self.python_arg(curr), self.value_kind(curr)));
                 interpolated = true;
             }
+        }
+        if !has_text {
+            return None;
         }
         if !interpolated {
             args.clear();
@@ -3064,7 +3362,11 @@ impl<'a> SourceQuery<'a> {
         if !self.flatten_concat(node, &mut pieces) {
             return vec![];
         }
-        let parts = self.concat_parts(pieces);
+        Self::with_constant(self.concat_parts(pieces))
+    }
+
+    /// The `parts` of a message if any of them could be a constant, or else nothing.
+    fn with_constant(parts: Vec<ConcatPart>) -> Vec<ConcatPart> {
         if parts.iter().any(|part| {
             matches!(
                 part,
@@ -3932,6 +4234,7 @@ pub(crate) fn printf_to_placeholders(text: &str) -> (String, Vec<Arg>) {
     (pattern.into_owned(), args)
 }
 
+#[derive(Clone)]
 enum ConcatPiece<'a> {
     Literal(Cow<'a, str>),
     Expr(Node<'a>),
