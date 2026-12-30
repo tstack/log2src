@@ -80,18 +80,24 @@ pub(crate) fn concat_parts_pattern(
     language: SourceLanguage,
     parts: &[ConcatPart],
 ) -> (String, Vec<Arg>) {
-    let mut pattern = String::new();
+    let pattern: String = parts
+        .iter()
+        .map(|part| match part {
+            ConcatPart::Literal(text) => text.as_str(),
+            ConcatPart::Expr { .. } => "{}",
+        })
+        .collect();
+    // The placeholders in a literal can depend on the other parts.
+    let regex = language.placeholder_regex_for(&pattern);
     let mut args = Vec::new();
     for part in parts {
         match part {
             ConcatPart::Literal(text) => {
-                for cap in language.get_placeholder_regex().captures_iter(text) {
+                for cap in regex.captures_iter(text) {
                     args.push((language.captures_to_format_arg(&cap), ValueKind::Any));
                 }
-                pattern.push_str(text);
             }
             ConcatPart::Expr { text, kind, .. } => {
-                pattern.push_str("{}");
                 args.push((FormatArgument::Named(text.clone()), *kind));
             }
         }
@@ -2639,7 +2645,10 @@ impl<'a> SourceQuery<'a> {
         let language = self.source_language;
         let mut counter = ArgCounter::default();
         let mut args = Vec::new();
-        for cap in language.get_placeholder_regex().captures_iter(&pattern) {
+        for cap in language
+            .placeholder_regex_for(&pattern)
+            .captures_iter(&pattern)
+        {
             let start = cap.get(0).unwrap().start();
             if let Some((_, name)) = macros.iter().find(|(offset, _)| *offset == start) {
                 args.push((FormatArgument::Named(name.to_string()), ValueKind::Any));

@@ -240,7 +240,7 @@ impl Cache {
 
 /// The revision of what extraction produces, which is bumped whenever that changes.  A cache
 /// database keeps what each revision extracted separately, and only this one's are used.
-pub const CACHE_REVISION: u32 = 88;
+pub const CACHE_REVISION: u32 = 89;
 
 /// A log statement and the file it is in, which has the details shared by all of the
 /// statements in the file.  This is what the matching API returns, and it serializes to a
@@ -634,6 +634,8 @@ pub struct SourceTree {
     /// for in all of the paths, which is too slow to do for every statement found by the
     /// prefilter.  Cleared whenever the statements change.
     files_by_name: RwLock<HashMap<String, Arc<[SourceFileID]>>>,
+    /// The source files that the names of loggers refer to, see [`Self::files_of_logger()`].
+    files_by_logger: RwLock<HashMap<String, Arc<[SourceFileID]>>>,
     /// The prefixes that were found in front of the messages of a statement, like the device
     /// name that the Linux kernel's `dev_info()` adds, so the next message from the statement
     /// is matched without looking for the prefix again, see `learned_match()`.  Cleared
@@ -731,8 +733,13 @@ struct MacroLevel {
 fn macro_levels<'a>(
     files: impl Iterator<Item = &'a StatementsInFile>,
 ) -> HashMap<String, MacroLevel> {
+    // Sort by path so the first definition of a macro, whose family is used, is always the same.
+    let mut files: Vec<&StatementsInFile> = files
+        .filter(|sif| sif.language.is_c_family() && !sif.macros.is_empty())
+        .collect();
+    files.sort_by(|lhs, rhs| lhs.path.cmp(&rhs.path));
     let mut defs: HashMap<&str, Vec<&wrappers::MacroWrapper>> = HashMap::new();
-    for sif in files.filter(|sif| sif.language.is_c_family()) {
+    for sif in files {
         for wrapper in &sif.macros {
             defs.entry(wrapper.name.as_str()).or_default().push(wrapper);
         }
@@ -935,7 +942,36 @@ fn prune_log_calls_with(
     log_calls
 }
 
-/// The most file names that `SourceTree::files_by_name` remembers.
+/// Names of loggers that say nothing about the file: Python's default logger, and the
+/// `__name__` of whichever script was run.
+const GENERIC_LOGGER_NAMES: &[&str] = &["root", "__main__"];
+
+/// The name of a logger that can refer to source files, see [`SourceTree::files_of_logger()`].
+pub(crate) struct LoggerName<'a> {
+    parts: Vec<&'a OsStr>,
+}
+
+impl<'a> LoggerName<'a> {
+    /// Returns `None` for a name that says nothing about the file.
+    pub(crate) fn new(name: &'a str) -> Option<Self> {
+        (!GENERIC_LOGGER_NAMES.contains(&name)).then(|| Self {
+            parts: name.split('.').map(OsStr::new).collect(),
+        })
+    }
+
+    /// Check if the file at `path`, under `root`, is the module or class with this name, or is
+    /// in the package with it.
+    pub(crate) fn refers_to(&self, root: &Path, path: &str) -> bool {
+        let root_len = root.components().count();
+        let path = Path::new(path).with_extension("");
+        let path: Vec<&OsStr> = path.components().map(Component::as_os_str).collect();
+        path.windows(self.parts.len())
+            .enumerate()
+            .any(|(start, part)| start + self.parts.len() > root_len && part == self.parts)
+    }
+}
+
+/// The most names that `SourceTree::files_by_name` and `SourceTree::files_by_logger` remember.
 const MAX_FILES_BY_NAME: usize = 4096;
 
 /// Maps the source file that the file name in a log message refers to, and the message's line
@@ -983,6 +1019,7 @@ impl SourceTree {
             header_prefilter: OnceLock::new(),
             line_cache: RwLock::default(),
             files_by_name: RwLock::default(),
+            files_by_logger: RwLock::default(),
             learned_prefixes: RwLock::default(),
             log_calls: BTreeMap::new(),
             languages: BTreeSet::new(),
@@ -1193,6 +1230,10 @@ impl SourceTree {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.files_by_logger
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.learned_prefixes
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1390,6 +1431,46 @@ impl SourceTree {
             .unwrap_or_else(PoisonError::into_inner);
         // A long-running reader can see all sorts of file names, like temporary paths, so the
         // cache is started over instead of growing without a limit.
+        if cache.len() >= MAX_FILES_BY_NAME {
+            cache.clear();
+        }
+        cache.insert(name.to_string(), ids.clone());
+        ids
+    }
+
+    /// The source files that the name of a logger refers to, see [`LogRef::logger_name()`]: the
+    /// file of the module or class, like `app/db.py` for `app.db`, or all of the ones in the
+    /// package.  The name can start above the root, like when the root is the `app` directory,
+    /// but it has to end below it, since the root's own path says nothing about the files.  Only
+    /// the files with a statement that can win a match count, like for
+    /// [`StatementChanges::recheck()`](statement_changes::StatementChanges::recheck).
+    fn files_of_logger(&self, name: &str) -> Arc<[SourceFileID]> {
+        if let Some(ids) = self
+            .files_by_logger
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+        {
+            return ids.clone();
+        }
+        let mut ids: Vec<SourceFileID> = LoggerName::new(name).map_or_else(Vec::new, |logger| {
+            self.files_with_statements
+                .values()
+                .filter(|sif| {
+                    logger.refers_to(&self.tree.root_path, &sif.path)
+                        && sif
+                            .matchable_statements()
+                            .any(|src_ref| statement_changes::can_win(src_ref.stmt))
+                })
+                .map(|sif| sif.id)
+                .collect()
+        });
+        ids.sort_unstable();
+        let ids: Arc<[SourceFileID]> = ids.into();
+        let mut cache = self
+            .files_by_logger
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if cache.len() >= MAX_FILES_BY_NAME {
             cache.clear();
         }
@@ -1650,9 +1731,12 @@ impl SourceTree {
         readings
     }
 
-    /// The files that the file name in a log message refers to, see [`Self::files_named()`],
-    /// or `None` if the message has no file name.
+    /// The files that the file name in a log message refers to, see [`Self::files_named()`] and
+    /// [`Self::files_of_logger()`], or `None` if the message has no file name.
     fn message_file_ids(&self, log_ref: &LogRef) -> Option<Arc<[SourceFileID]>> {
+        if let Some(name) = log_ref.logger_name() {
+            return Some(self.files_of_logger(name));
+        }
         match log_ref.details {
             Some(LogDetails {
                 file: Some(filename),
@@ -3599,8 +3683,12 @@ impl LogMatcher {
     /// cache of the statements that matched, this depends on the order of the messages: a
     /// message that would match is not found if one with the same file and line that did not
     /// match came first.
+    ///
+    /// The file name can also be the name of the logger, like `app.db`, if there is no line
+    /// number.  Only the statements in the files for it are used, if there are any.
     pub fn match_statement(&self, log_ref: &LogRef, fallback: bool) -> Option<StatementMatch> {
         let start = std::time::Instant::now();
+        let log_ref = &self.resolve_logger(log_ref);
         if !fallback && self.known_unmatched(log_ref) {
             match_stats::record_line_cache_negative_hit();
             match_stats::record_message(start, Outcome::Unmatched, log_ref.body());
@@ -3614,6 +3702,20 @@ impl LogMatcher {
         }
         match_stats::record_message(start, outcome, log_ref.body());
         found
+    }
+
+    /// Leave out the file name of a log message if it is the name of a logger that no root has
+    /// files for.  Unlike a file name, that does not mean the message is from somewhere else,
+    /// since a logger can be given any name.
+    fn resolve_logger<'a>(&self, log_ref: &LogRef<'a>) -> LogRef<'a> {
+        let mut resolved = *log_ref;
+        if let (Some(name), Some(details)) = (log_ref.logger_name(), resolved.details.as_mut()) {
+            let mut roots = self.roots.values();
+            if roots.all(|coll| coll.files_of_logger(name).is_empty()) {
+                details.file = None;
+            }
+        }
+        resolved
     }
 
     /// The statement with the given ID, from [`Self::match_statement()`], or `None` if the ID
@@ -4359,12 +4461,22 @@ pub(crate) fn pointer_extension(spec: &str) -> Option<&str> {
 static C_PLACEHOLDER_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("{PRINTF_CONVERSION}{C_CONVERSIONS}")).unwrap());
 
-static CPP_PLACEHOLDER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+static CPP_PLACEHOLDER_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| cpp_placeholder_regex(PRINTF_CONVERSION));
+
+/// The placeholders of a C++ string with a `{}`.  A `%` followed by a space is a percent sign
+/// there, like in `"CPU at {}% idle"`, and not a conversion with a space flag.  The other
+/// conversions are still accepted, since the macros and expressions in a printf-style message
+/// are replaced with a `{}`.
+static CPP_BRACE_PLACEHOLDER_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| cpp_placeholder_regex(&PRINTF_CONVERSION.replace("[-+ #0']", "[-+#0']")));
+
+fn cpp_placeholder_regex(printf_conversion: &str) -> Regex {
     Regex::new(&format!(
-        r#"{PRINTF_CONVERSION}{C_CONVERSIONS}|\{{\{{|\}}\}}|\{{(?:([a-zA-Z_][a-zA-Z0-9_.]*)|(\d+))?\s*(?::[^}}]*)?}}"#
+        r#"{printf_conversion}{C_CONVERSIONS}|\{{\{{|\}}\}}|\{{(?:([a-zA-Z_][a-zA-Z0-9_.]*)|(\d+))?\s*(?::[^}}]*)?}}"#
     ))
     .unwrap()
-});
+}
 
 /// SLF4J-style placeholders.  String templates are converted to these placeholders, too.
 static KOTLIN_PLACEHOLDER_REGEX: LazyLock<Regex> =
@@ -4774,6 +4886,22 @@ impl SourceLanguage {
         }
     }
 
+    /// The regex for the placeholders in `text`, a whole format string, which can depend on what
+    /// else is in it, see [`CPP_BRACE_PLACEHOLDER_REGEX`].
+    fn placeholder_regex_for(&self, text: &str) -> &'static Regex {
+        let regex = self.get_placeholder_regex();
+        let has_brace = || {
+            regex
+                .find_iter(text)
+                .any(|found| found.as_str().starts_with('{') && found.as_str() != "{{")
+        };
+        if *self == SourceLanguage::Cpp && text.contains("% ") && has_brace() {
+            CPP_BRACE_PLACEHOLDER_REGEX.deref()
+        } else {
+            regex
+        }
+    }
+
     fn captures_to_format_arg(&self, caps: &Captures) -> FormatArgument {
         for (index, cap) in caps.iter().skip(1).enumerate() {
             if let Some(cap) = cap {
@@ -4913,8 +5041,10 @@ impl<'a> LogRefBuilder<'a> {
         self.details.file = file;
         self
     }
+    /// The lines are counted from one, so a zero, like from a caller that has a number for every
+    /// message, or a log with a line that is not a number, is the same as none.
     pub fn with_lineno(mut self, lineno: Option<usize>) -> Self {
-        self.details.lineno = lineno;
+        self.details.lineno = lineno.filter(|lineno| *lineno > 0);
         self
     }
     pub fn with_level(mut self, level: Option<&'a str>) -> Self {
@@ -5009,10 +5139,38 @@ fn is_java_exception(line: &str) -> bool {
         && (class.ends_with("Exception") || class.ends_with("Error"))
 }
 
+/// The extensions of source files in languages that are not supported, to tell the name of a
+/// file from the name of a logger.  The ones that are also likely names of modules, like `fs` or
+/// `ml`, are left out.
+const OTHER_SOURCE_EXTENSIONS: &[&str] = &[
+    "cjs", "clj", "cs", "dart", "erl", "ex", "exs", "go", "groovy", "hs", "js", "jsx", "lua",
+    "mjs", "php", "pl", "rb", "scala", "sh", "swift", "ts", "tsx", "vue", "zig",
+];
+
 impl<'a> LogRef<'a> {
-    /// True if the message has the name of the source file it is from.
+    /// True if the message has the name of the source file it is from.  The name of a logger is
+    /// not one, since it can stand for a whole package.
     fn has_file(&self) -> bool {
-        self.details.is_some_and(|details| details.file.is_some())
+        self.details.is_some_and(|details| details.file.is_some()) && self.logger_name().is_none()
+    }
+
+    /// The name of the logger, if a log format gives that as the file, since a logger is often
+    /// named after its module or class, like `app.db`.  The logger does not know the line, so a
+    /// name with a line number is from the source file, and so is one with the extension of a
+    /// source file, even if the language is not supported.
+    fn logger_name(self) -> Option<&'a str> {
+        let details = self.details?;
+        let name = details.file.filter(|name| !name.is_empty())?;
+        let path = Path::new(name);
+        let other_source = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| OTHER_SOURCE_EXTENSIONS.contains(&ext));
+        (details.lineno.is_none()
+            && !name.contains(['/', '\\'])
+            && !other_source
+            && SourceLanguage::from_path(path).is_none())
+        .then_some(name)
     }
 
     /// The file name and line number of the log statement, if the message has both.
@@ -6413,6 +6571,176 @@ class Dup {
         assert_eq!(match_path("/build/tmp/src/Other.java", "count is 3"), None);
         let coll = matcher.roots.values().next().unwrap();
         assert_eq!(coll.files_by_name.read().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn test_match_logger_name() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().canonicalize().unwrap().join("app");
+        let write = |name: &str, text: &str| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                path,
+                format!("def run(a, b):\n    logger.info({text}, a, b)\n"),
+            )
+            .unwrap();
+        };
+        write("db.py", "\"failed %s with %s\"");
+        write("web/__init__.py", "\"failed %s with %s\"");
+        write("web/views.py", "\"viewed %s by %s\"");
+        write("webhook.py", "\"viewed %s by %s\"");
+        write("pair.py", "\"%s: %s\"");
+        let matcher = matcher_for(&root);
+        let log_ref = |name, lineno, msg| {
+            LogRefBuilder::new()
+                .with_file(Some(name))
+                .with_lineno(lineno)
+                .with_body(Some(msg))
+                .build(msg)
+        };
+        let match_line = |name, lineno, msg| {
+            matcher
+                .match_log_statement(&log_ref(name, lineno, msg), &LogMatchOptions::default())
+                .and_then(|mapping| mapping.src_ref)
+                .map(|src_ref| {
+                    let path = Path::new(src_ref.source_path());
+                    let path = path.strip_prefix(&root).unwrap();
+                    path.to_string_lossy().replace('\\', "/")
+                })
+        };
+        let match_name = |name, msg| {
+            let found = match_line(name, None, msg);
+            // A zero is the same as no line number, which lnav gives for that.
+            assert_eq!(match_line(name, Some(0), msg), found);
+            found
+        };
+        let failed = "failed x with y";
+        let viewed = "viewed x by y";
+
+        // The name starts with the root's own directory.
+        assert_eq!(match_name("app.db", failed).unwrap(), "db.py");
+        assert_eq!(match_name("app.web", failed).unwrap(), "web/__init__.py");
+        // A package has the files in it, but not the ones that only start with its name.
+        assert_eq!(match_name("app.web", viewed).unwrap(), "web/views.py");
+        assert_eq!(match_name("app.webhook", viewed).unwrap(), "webhook.py");
+        assert_eq!(match_name("app.db", viewed), None);
+        // A made up name says nothing about the file, and neither does the root's.
+        assert!(match_name("app.jobs.nightly", failed).is_some());
+        assert!(match_name("root", viewed).is_some());
+        assert!(match_name("app", viewed).is_some());
+        // A file that is not in the root is still somewhere else, and so is a name with a line.
+        assert_eq!(match_name("other.py", failed), None);
+        assert_eq!(match_line("app.jobs.nightly", Some(2), failed), None);
+        // A format without any text needs the name of the file.
+        assert_eq!(match_name("app.pair", "x: y"), None);
+        assert_eq!(match_name("pair.py", "x: y").unwrap(), "pair.py");
+    }
+
+    /// Some names say nothing about the file, and the name of a source file is not a logger.
+    #[test]
+    fn test_match_generic_logger_name() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path().canonicalize().unwrap();
+        for (name, text) in [
+            ("tools/__main__.py", "closed %s"),
+            ("root/util.py", "opened %s"),
+            ("scripts/run.py", "running job %s"),
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                path,
+                format!("def run(a):\n    logger.info(\"{text}\", a)\n"),
+            )
+            .unwrap();
+        }
+        let matcher = matcher_for(&root);
+        let msg = "running job 3";
+        let matches = |name| {
+            let log_ref = LogRefBuilder::new()
+                .with_file(Some(name))
+                .with_body(Some(msg))
+                .build(msg);
+            matcher.match_statement(&log_ref, false).is_some()
+        };
+        assert!(matches("__main__"));
+        assert!(matches("root"));
+        assert!(matches("scripts.run"));
+        assert!(!matches("tools"));
+        assert!(!matches("tools.__main__"));
+        for name in ["server.go", "Main.scala", "index.ts"] {
+            assert!(!matches(name), "{name}");
+        }
+    }
+
+    /// A percent sign after a `{}` is not the start of a conversion.
+    #[test]
+    fn test_cpp_percent_sign() {
+        let code = CodeSource::from_string(
+            Path::new("in-mem.cc"),
+            r#"
+void f(int x) {
+    spdlog::info("CPU at {}% idle", x);
+    spdlog::info("used {}% of disk {}", x, x);
+    log_info("100% done with " + name);
+    log_info("offset % d", x);
+    log_info("took %d of " SOME_UNIT " ms", x);
+}
+"#,
+        );
+        let sif = extract_logging(&[code], &ProgressTracker::new())
+            .pop()
+            .unwrap();
+        let patterns: Vec<&str> = sif
+            .log_statements
+            .iter()
+            .map(|stmt| stmt.pattern().as_str())
+            .collect();
+        assert_eq!(
+            patterns,
+            [
+                r"(?s)^CPU at (.*)% idle$",
+                r"(?s)^used (.*)% of disk (.*)$",
+                r"(?s)^100% done with (.*)$",
+                r"(?s)^offset (.*)$",
+                r"(?s)^took (.*) of (.*) ms$",
+            ]
+        );
+        assert_eq!(sif.log_statements[2].args.len(), 1);
+    }
+
+    /// The level of a macro does not depend on the order the files are visited in.
+    #[test]
+    fn test_macro_levels_order() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        for (name, text) in [
+            (
+                "a.c",
+                "#define FOO(fmt, ...) aaa_err(fmt, ##__VA_ARGS__)\n\
+                 void a(int x) { aaa_err(\"first thing %d\", x); }\n",
+            ),
+            (
+                "b.c",
+                "#define FOO(fmt, ...) bbb_err(fmt, ##__VA_ARGS__)\n\
+                 void b(int x) { bbb_err(\"second thing %d\", x); bbb_warn(\"third thing %d\", x); }\n",
+            ),
+            ("c.c", "void c(int x) { FOO(\"fourth thing %d\", x); }\n"),
+        ] {
+            fs::write(temp_dir.path().join(name), text).unwrap();
+        }
+        // Each matcher's maps have another order.
+        let found: BTreeSet<(LogLevel, MessageCategory)> = (0..30)
+            .map(|_| {
+                let matcher = matcher_for(temp_dir.path());
+                let stmt = matcher
+                    .statements()
+                    .find(|stmt| stmt.text.contains("fourth"))
+                    .unwrap();
+                (stmt.level, stmt.category)
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
     }
 
     const SAME_TEXT_SRC: &str = r#"package com.example;

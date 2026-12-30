@@ -23,12 +23,16 @@
 //! signature, so it is removed and added too.  Only the statements that can win a match, see
 //! [`can_win()`], are counted, so a change to a file that only has, say, `println!()`s does not
 //! change any match.
+//!
+//! A message with the name of a logger, like `app.db`, is only matched in the logger's files, if
+//! there are any, see `LogMatcher::resolve_logger()`.  So its match can also change because a
+//! file got its first statement, or lost its last one, no matter what the statement is.
 
 use crate::prefilter::Prefilter;
 use crate::source_hier::SourceFileID;
 use crate::{
-    has_fallback_quality, match_signature, LogLevel, LogMatcher, LogRef, MessageCategory,
-    Statement, StatementId, StatementMatch, StatementsInFile,
+    has_fallback_quality, match_signature, LogLevel, LogMatcher, LogRef, LoggerName,
+    MessageCategory, Statement, StatementId, StatementMatch, StatementsInFile,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -106,7 +110,10 @@ type FileStatements = Vec<StatementState>;
 
 /// The files with statements that can win a match, as of a generation, by their root and path,
 /// which stay the same when a file changes, unlike its ID.
-type Snapshot = HashMap<(PathBuf, String), FileStatements>;
+type Snapshot = HashMap<FilePath, FileStatements>;
+
+/// The root of a file and its path.
+type FilePath = (PathBuf, String);
 
 /// Where a statement's ID went, see the module docs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -128,6 +135,10 @@ struct Step {
     added: HashSet<StatementId>,
     /// The statements that are the same, with new IDs.
     renamed: HashMap<StatementId, Renamed>,
+    /// The files that did not have any statements before.
+    gained_files: HashSet<FilePath>,
+    /// The files that do not have any statements now.
+    lost_files: HashSet<FilePath>,
     /// The statements in `removed` and `added`, see [`MAX_CHANGES`].
     changes: usize,
 }
@@ -177,6 +188,10 @@ struct Combined {
     added: Vec<(PathBuf, Prefilter)>,
     /// Like `added`, for the statements that moved, see [`Renamed::moved`].
     moved: Vec<(PathBuf, Prefilter)>,
+    /// The files that got their first statement in any of the steps.
+    gained_files: HashSet<FilePath>,
+    /// The files that lost their last statement in any of the steps.
+    lost_files: HashSet<FilePath>,
 }
 
 /// Keep only the last [`MAX_SAME`] of `generations`.
@@ -258,16 +273,22 @@ impl ChangeHistory {
         let mut removed = HashSet::new();
         let mut added = HashSet::new();
         let mut renamed = HashMap::new();
+        let mut gained_files = HashSet::new();
+        let mut lost_files = HashSet::new();
         for (path, before) in &self.snapshot {
             match snapshot.get(path) {
                 Some(after) if after == before => {}
                 Some(after) => diff_file(before, after, &mut removed, &mut added, &mut renamed),
-                None => removed.extend(before.iter().map(|state| state.id)),
+                None => {
+                    removed.extend(before.iter().map(|state| state.id));
+                    lost_files.insert(path.clone());
+                }
             }
         }
         for (path, after) in &snapshot {
             if !self.snapshot.contains_key(path) {
                 added.extend(after.iter().map(|state| state.id));
+                gained_files.insert(path.clone());
             }
         }
         let changes = removed.len() + added.len();
@@ -291,6 +312,8 @@ impl ChangeHistory {
             removed,
             added,
             renamed,
+            gained_files,
+            lost_files,
             changes,
         });
         let mut total: usize = self.steps.iter().map(|step| step.changes).sum();
@@ -320,9 +343,11 @@ fn has_lineno(log_ref: &LogRef) -> bool {
 impl StatementChanges<'_> {
     /// True if no statements were added, so only the messages whose statement was removed, or
     /// moved, have to be matched again, which can be told without reading them, see
-    /// [`Self::removed()`].
+    /// [`Self::removed()`].  This is also false if a file lost all of its statements, since a
+    /// message with the name of its logger can match the ones in the other files now, which is
+    /// the same as adding them for that message.
     pub fn nothing_added(&self) -> bool {
-        self.combined.added.is_empty()
+        self.combined.added.is_empty() && self.combined.lost_files.is_empty()
     }
 
     /// True if no statements were removed, so a message only has to be matched again if an
@@ -382,13 +407,19 @@ impl StatementChanges<'_> {
     /// be matched again: its statement was removed, see [`Self::removed()`], or a statement
     /// that was added, or for a message with a line number, one that moved, has its key literal
     /// in the message, so it might match all or part of it.  That is checked with a prefilter
-    /// of only those statements, which is much faster than matching the message.
+    /// of only those statements, which is much faster than matching the message.  A message with
+    /// the name of a logger also has to be matched again if one of the logger's files got its
+    /// first statement, or lost its last one, since that can change the files it is matched in.
     pub fn recheck(
         &self,
         log_ref: &LogRef,
         fallback: bool,
         previous: Option<&PreviousMatch>,
     ) -> Recheck {
+        if self.logger_files_changed(log_ref) {
+            return Recheck::Rematch;
+        }
+        let log_ref = &self.matcher.resolve_logger(log_ref);
         let lineno = has_lineno(log_ref);
         if self.removed(previous, lineno)
             || self.might_match(&self.combined.added, log_ref, fallback)
@@ -398,6 +429,20 @@ impl StatementChanges<'_> {
         } else {
             Recheck::Keep
         }
+    }
+
+    /// Whether a log message has the name of a logger, and one of the files for it got its first
+    /// statement, or lost its last one.
+    fn logger_files_changed(&self, log_ref: &LogRef) -> bool {
+        let Some(name) = log_ref.logger_name().and_then(LoggerName::new) else {
+            return false;
+        };
+        let combined = &self.combined;
+        combined
+            .gained_files
+            .iter()
+            .chain(&combined.lost_files)
+            .any(|(root, path)| name.refers_to(root, path))
     }
 
     fn might_match(
@@ -532,6 +577,10 @@ impl LogMatcher {
                 .position(|step| step.from.contains(&generation))?
         };
         let (removed, renamed, added) = combine(history.steps.range(start..));
+        let files_of = |files: fn(&Step) -> &HashSet<FilePath>| {
+            let steps = history.steps.range(start..);
+            steps.flat_map(files).cloned().collect::<HashSet<_>>()
+        };
         let moved: HashSet<StatementId> = renamed
             .values()
             .filter(|renamed| renamed.moved)
@@ -542,6 +591,8 @@ impl LogMatcher {
             moved: self.prefilters(&moved),
             removed,
             renamed,
+            gained_files: files_of(|step| &step.gained_files),
+            lost_files: files_of(|step| &step.lost_files),
         });
         history
             .combined
@@ -811,12 +862,12 @@ mod tests {
         );
         let at_third = match_all(&matcher);
 
-        // Removing a file only rematches its messages, and the ones read in pieces, which
-        // don't have to be read to tell.
+        // Removing a file only rematches its messages, and the ones read in pieces.  The others
+        // have to be read, since they could have the name of the file's logger.
         fs::remove_file(root.join("a.rs")).unwrap();
         scan(&mut matcher);
         let changes = matcher.changes_since(third).unwrap();
-        assert!(changes.nothing_added());
+        assert!(!changes.nothing_added());
         let removed: Vec<bool> = at_third
             .iter()
             .map(|found| {
@@ -934,6 +985,108 @@ mod tests {
                 Recheck::Keep,
                 "{msg:?}"
             );
+        }
+    }
+
+    /// A message with the name of a logger can match in any file until the logger's own file has
+    /// a statement.
+    #[test]
+    fn test_logger_file_added() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        fs::write(root.join("a.rs"), A_RS).unwrap();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(root).unwrap();
+        let first = scan(&mut matcher);
+        let msg = "starting worker 3";
+        let log_ref = |name| {
+            LogRefBuilder::new()
+                .with_file(Some(name))
+                .with_body(Some(msg))
+                .build(msg)
+        };
+        let previous = matcher.match_statement(&log_ref("app.db"), false).unwrap();
+        let previous = PreviousMatch::from(&previous);
+
+        fs::create_dir(root.join("app")).unwrap();
+        fs::write(
+            root.join("app/db.rs"),
+            "fn g() {\n    info!(\"closed it\");\n}\n",
+        )
+        .unwrap();
+        scan(&mut matcher);
+        let changes = matcher.changes_since(first).unwrap();
+        let recheck = |name| changes.recheck(&log_ref(name), false, Some(&previous));
+        assert_eq!(recheck("app.db"), Recheck::Rematch);
+        assert_eq!(recheck("app.web"), Recheck::Keep);
+        assert_eq!(recheck("a"), Recheck::Keep);
+        assert_eq!(matcher.match_statement(&log_ref("app.db"), false), None);
+    }
+
+    /// The logger's file is added in the same scan that gives the statement that a message
+    /// matched a new ID, and the caller does not have to give the match.
+    #[test]
+    fn test_logger_file_added_with_edit() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        fs::write(root.join("a.rs"), A_RS).unwrap();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(root).unwrap();
+        let first = scan(&mut matcher);
+        let msg = "starting worker 3";
+        let log_ref = LogRefBuilder::new()
+            .with_file(Some("app.db"))
+            .with_body(Some(msg))
+            .build(msg);
+        let previous = matcher.match_statement(&log_ref, false).unwrap();
+        let previous = PreviousMatch::from(&previous);
+
+        fs::write(root.join("a.rs"), format!("// a comment\n{A_RS}")).unwrap();
+        fs::create_dir(root.join("app")).unwrap();
+        write(root, "app/db.rs", "    info!(\"closed it\");\n");
+        scan(&mut matcher);
+        assert_eq!(matcher.match_statement(&log_ref, false), None);
+        let changes = matcher.changes_since(first).unwrap();
+        assert!(changes.renamed(previous.id).is_some());
+        for previous in [Some(&previous), None] {
+            assert_eq!(changes.recheck(&log_ref, false, previous), Recheck::Rematch);
+        }
+    }
+
+    /// A message with the name of a logger can match in any file again when the logger's own
+    /// file is gone, or has no statements that can match.
+    #[test]
+    fn test_logger_file_lost() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        fs::write(root.join("a.rs"), A_RS).unwrap();
+        fs::create_dir(root.join("app")).unwrap();
+        let mut matcher = LogMatcher::new();
+        matcher.add_root(root).unwrap();
+        let msg = "starting worker 3";
+        let log_ref = |name| {
+            LogRefBuilder::new()
+                .with_file(Some(name))
+                .with_body(Some(msg))
+                .build(msg)
+        };
+        for deleted in [true, false] {
+            write(root, "app/db.rs", "    info!(\"closed it\");\n");
+            let before = scan(&mut matcher);
+            assert_eq!(matcher.match_statement(&log_ref("app.db"), false), None);
+            if deleted {
+                fs::remove_file(root.join("app/db.rs")).unwrap();
+            } else {
+                write(root, "app/db.rs", "    println!(\"ok\");\n");
+            }
+            scan(&mut matcher);
+            assert!(matcher.match_statement(&log_ref("app.db"), false).is_some());
+            let changes = matcher.changes_since(before).unwrap();
+            // The message has to be read to tell.
+            assert!(!changes.nothing_added());
+            let recheck = |name| changes.recheck(&log_ref(name), false, None);
+            assert_eq!(recheck("app.db"), Recheck::Rematch);
+            assert_eq!(recheck("app.web"), Recheck::Keep);
         }
     }
 

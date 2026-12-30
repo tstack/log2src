@@ -402,9 +402,14 @@ impl CacheDb {
 
     /// Give the space of the rows that were removed back to the file system.
     pub(crate) fn incremental_vacuum(&self) -> Result<(), LogError> {
-        self.conn
-            .execute_batch("PRAGMA incremental_vacuum;")
-            .map_err(write_error)
+        // Each step only frees a page, and `execute_batch()` only takes one.
+        let vacuum = || {
+            let mut stmt = self.conn.prepare("PRAGMA incremental_vacuum")?;
+            let mut rows = stmt.query([])?;
+            while rows.next()?.is_some() {}
+            Ok::<_, rusqlite::Error>(())
+        };
+        vacuum().map_err(write_error)
     }
 
     /// Start writing.  The write lock is taken right away, so another process that is saving
@@ -635,6 +640,26 @@ mod test {
         drop(conn);
         let db = CacheDb::create(&path).unwrap();
         assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+    }
+
+    /// All of the free pages are given back, and not only the first one.
+    #[test]
+    fn test_incremental_vacuum() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut db = CacheDb::create(&temp_dir.path().join("root.db")).unwrap();
+        let tx = db.write().unwrap();
+        let key = FileKey::of(OsStr::new("a.c"), b"a");
+        tx.put_extract(&key, 1, Some(&[0x5a; 200_000])).unwrap();
+        tx.commit().unwrap();
+        db.conn.execute("DELETE FROM extracts", []).unwrap();
+        let free_pages = || -> i64 {
+            db.conn
+                .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert!(free_pages() > 10);
+        db.incremental_vacuum().unwrap();
+        assert_eq!(free_pages(), 0);
     }
 
     /// Reading what a database holds lists the revisions in it and does not change it.

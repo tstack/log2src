@@ -1767,7 +1767,7 @@ fn build_any_matcher(raw: bool, text: &str, language: SourceLanguage) -> Option<
     // The regex for literal text that has not been added to `pattern` yet.
     let mut pending = String::new();
     let mut counter = ArgCounter::default();
-    for cap in language.get_placeholder_regex().captures_iter(text) {
+    for cap in language.placeholder_regex_for(text).captures_iter(text) {
         let placeholder = cap.get(0).unwrap();
         if !raw && is_unicode_escape(&text[..placeholder.start()]) {
             // Something like Rust's "\u{1F600}" is an escape and not a placeholder.
