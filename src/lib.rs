@@ -240,7 +240,7 @@ impl Cache {
 
 /// The revision of what extraction produces, which is bumped whenever that changes.  A cache
 /// database keeps what each revision extracted separately, and only this one's are used.
-pub const CACHE_REVISION: u32 = 87;
+pub const CACHE_REVISION: u32 = 88;
 
 /// A log statement and the file it is in, which has the details shared by all of the
 /// statements in the file.  This is what the matching API returns, and it serializes to a
@@ -4114,6 +4114,10 @@ const JAVA_COMMENTS: &str = "[(line_comment) (block_comment)]*";
 const JAVA_OBJECT_NAME: &str =
     "[(identifier) @object-name (field_access field: (identifier) @object-name)]";
 
+/// The nodes with the text of a message that is logged or thrown.  A conditional is only looked
+/// for there, since the strings that are chosen for other calls are rarely messages.
+const JAVA_LOGGED: &str = "(string_literal) (binary_expression) (ternary_expression)";
+
 static JAVA_QUERY: LazyLock<String> = LazyLock::new(|| {
     format!(
         r#"
@@ -4123,10 +4127,10 @@ static JAVA_QUERY: LazyLock<String> = LazyLock::new(|| {
                         arguments: [
                             (argument_list (template_expression
                                 template_argument: (string_literal) @arguments))
-                            (argument_list . [(string_literal) (binary_expression)] @arguments)
+                            (argument_list . [{JAVA_LOGGED}] @arguments)
                             ; java.util.logging's log(Level, String, ...) or a SLF4J Marker
                             (argument_list . [(field_access) (identifier)] .
-                                [(string_literal) (binary_expression)] @arguments)
+                                [{JAVA_LOGGED}] @arguments)
                         ]
                         (#match? @object-name "{JAVA_LOGGER_OBJECT}")
                         (#not-match? @object-name "{JAVA_NOT_LOGGER_OBJECT}")
@@ -4152,11 +4156,11 @@ static JAVA_QUERY: LazyLock<String> = LazyLock::new(|| {
                         name: (identifier) @method-name
                         arguments: [
                             (argument_list . (lambda_expression
-                                body: [(string_literal) (binary_expression)] @arguments))
+                                body: [{JAVA_LOGGED}] @arguments))
                             (argument_list . (_) . (lambda_expression
-                                body: [(string_literal) (binary_expression)] @arguments))
+                                body: [{JAVA_LOGGED}] @arguments))
                             (argument_list . (_) . (_) . (lambda_expression
-                                body: [(string_literal) (binary_expression)] @arguments))
+                                body: [{JAVA_LOGGED}] @arguments))
                             (argument_list . (lambda_expression
                                 body: (method_invocation) @message-call))
                             (argument_list . (_) . (lambda_expression
@@ -4221,7 +4225,7 @@ static JAVA_QUERY: LazyLock<String> = LazyLock::new(|| {
                         (object_creation_expression
                             type: (_) @exception-name
                             arguments: [
-                                (argument_list . [(string_literal) (binary_expression)] @arguments)
+                                (argument_list . [{JAVA_LOGGED}] @arguments)
                                 (argument_list . (method_invocation) @message-call)
                             ]
                         )
@@ -4287,7 +4291,7 @@ static KOTLIN_QUERY: LazyLock<String> = LazyLock::new(|| {
                             {object}
                             (identifier) @method-name)
                         (value_arguments .
-                            (value_argument . [(string_literal) (binary_expression)] @arguments))
+                            (value_argument . [(string_literal) (binary_expression) (if_expression)] @arguments))
                         {is_logger}
                         (#match? @method-name "debug|info|warn|trace|error")
                     )
@@ -4297,7 +4301,7 @@ static KOTLIN_QUERY: LazyLock<String> = LazyLock::new(|| {
                             {object}
                             (identifier) @method-name)
                         (annotated_lambda
-                            (lambda_literal [(string_literal) (binary_expression)] @arguments .))
+                            (lambda_literal [(string_literal) (binary_expression) (if_expression)] @arguments .))
                         {is_logger}
                         (#match? @method-name "debug|info|warn|trace|error")
                     )
@@ -4308,7 +4312,7 @@ static KOTLIN_QUERY: LazyLock<String> = LazyLock::new(|| {
                                 {object}
                                 (identifier) @method-name))
                         (annotated_lambda
-                            (lambda_literal [(string_literal) (binary_expression)] @arguments .))
+                            (lambda_literal [(string_literal) (binary_expression) (if_expression)] @arguments .))
                         {is_logger}
                         (#match? @method-name "debug|info|warn|trace|error")
                     )
@@ -4482,13 +4486,109 @@ fn c_family_query(literals: &str, cpp: bool) -> String {
 }
 
 /// Like C++, but without raw strings, and `+` on a string-literal is never a concatenation.
-static C_QUERY: LazyLock<String> =
-    LazyLock::new(|| c_family_query("(string_literal) (concatenated_string)", false));
+static C_QUERY: LazyLock<String> = LazyLock::new(|| {
+    c_family_query(
+        "(string_literal) (concatenated_string) (conditional_expression)",
+        false,
+    )
+});
 static CPP_QUERY: LazyLock<String> = LazyLock::new(|| {
     c_family_query(
         "(string_literal) (raw_string_literal) (concatenated_string) (binary_expression) \
-         (user_defined_literal)",
+         (user_defined_literal) (conditional_expression)",
         true,
+    )
+});
+
+/// The nodes with the text of a message in Python, which can be in its own parentheses, like
+/// `logger.info(("a " "b"))`, or be a choice, like `logger.info("a" if x else "b")`.
+const PYTHON_MESSAGE: &str = "(string) (concatenated_string) (binary_operator) \
+     (parenthesized_expression) (conditional_expression)";
+
+/// A comment can come before the message, like `logger.error(  # type: ignore`.
+static PYTHON_QUERY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"
+                (
+                    (expression_statement
+                      (call
+                        function: (_) @func
+                        arguments: (argument_list . (comment)* .
+                          [{PYTHON_MESSAGE}] @args
+                        )
+                      )
+                    )
+                )
+                ; `logger.log(logging.WARNING, "...")`
+                (
+                    (expression_statement
+                      (call
+                        function: (_) @func
+                        arguments: (argument_list . (comment)* .
+                          (_) . (comment)* .
+                          [{PYTHON_MESSAGE}] @args
+                        )
+                      )
+                    )
+                    (#match? @func "(^|\\.)log$")
+                )
+                ; `logger.info("{{}} done".format(name))`
+                (
+                    (expression_statement
+                      (call
+                        function: (_) @func
+                        arguments: (argument_list . (comment)* .
+                          (call
+                            function: (attribute
+                              object: [(string) (concatenated_string)]
+                              attribute: (identifier) @_format)) @args
+                        )
+                      )
+                    )
+                    (#eq? @_format "format")
+                )
+                ; `logging.log(logging.INFO, "{{}} done".format(name))`
+                (
+                    (expression_statement
+                      (call
+                        function: (_) @func
+                        arguments: (argument_list . (comment)* .
+                          (_) . (comment)* .
+                          (call
+                            function: (attribute
+                              object: [(string) (concatenated_string)]
+                              attribute: (identifier) @_format)) @args
+                        )
+                      )
+                    )
+                    (#eq? @_format "format")
+                    (#match? @func "(^|\\.)log$")
+                )
+                ; an exception, like `raise ValueError(f"...")`
+                (raise_statement
+                  (call
+                    function: (_) @func
+                    arguments: (argument_list . (comment)* .
+                      [{PYTHON_MESSAGE}] @args
+                    )
+                  )
+                )
+                ; `raise ValueError("{{}} failed".format(name))`
+                (
+                  (raise_statement
+                    (call
+                      function: (_) @func
+                      arguments: (argument_list . (comment)* .
+                        (call
+                          function: (attribute
+                            object: [(string) (concatenated_string)]
+                            attribute: (identifier) @_format)) @args
+                      )
+                    )
+                  )
+                  (#eq? @_format "format")
+                )
+                "#
     )
 });
 
@@ -4648,93 +4748,7 @@ impl SourceLanguage {
             SourceLanguage::Java => JAVA_QUERY.as_str(),
             SourceLanguage::C => C_QUERY.as_str(),
             SourceLanguage::Cpp => CPP_QUERY.as_str(),
-            SourceLanguage::Python => {
-                // The message can be in its own parentheses, like `logger.info(("a " "b"))`.
-                r#"
-                (
-                    (expression_statement
-                      (call
-                        function: (_) @func
-                        arguments: (argument_list .
-                          [(string) (concatenated_string) (binary_operator)
-                           (parenthesized_expression)] @args
-                        )
-                      )
-                    )
-                )
-                ; `logger.log(logging.WARNING, "...")`
-                (
-                    (expression_statement
-                      (call
-                        function: (_) @func
-                        arguments: (argument_list .
-                          (_) .
-                          [(string) (concatenated_string) (binary_operator)
-                           (parenthesized_expression)] @args
-                        )
-                      )
-                    )
-                    (#match? @func "(^|\\.)log$")
-                )
-                ; `logger.info("{} done".format(name))`
-                (
-                    (expression_statement
-                      (call
-                        function: (_) @func
-                        arguments: (argument_list .
-                          (call
-                            function: (attribute
-                              object: [(string) (concatenated_string)]
-                              attribute: (identifier) @_format)) @args
-                        )
-                      )
-                    )
-                    (#eq? @_format "format")
-                )
-                ; `logging.log(logging.INFO, "{} done".format(name))`
-                (
-                    (expression_statement
-                      (call
-                        function: (_) @func
-                        arguments: (argument_list .
-                          (_) .
-                          (call
-                            function: (attribute
-                              object: [(string) (concatenated_string)]
-                              attribute: (identifier) @_format)) @args
-                        )
-                      )
-                    )
-                    (#eq? @_format "format")
-                    (#match? @func "(^|\\.)log$")
-                )
-                ; an exception, like `raise ValueError(f"...")`
-                (raise_statement
-                  (call
-                    function: (_) @func
-                    arguments: (argument_list .
-                      [(string) (concatenated_string) (binary_operator)
-                       (parenthesized_expression)] @args
-                    )
-                  )
-                )
-                ; `raise ValueError("{} failed".format(name))`
-                (
-                  (raise_statement
-                    (call
-                      function: (_) @func
-                      arguments: (argument_list .
-                        (call
-                          function: (attribute
-                            object: [(string) (concatenated_string)]
-                            attribute: (identifier) @_format)) @args
-                      )
-                    )
-                  )
-                  (#eq? @_format "format")
-                )
-                "#
-            }
+            SourceLanguage::Python => PYTHON_QUERY.as_str(),
             SourceLanguage::Kotlin => KOTLIN_QUERY.as_str(),
         }
     }
@@ -11915,6 +11929,8 @@ def main(name, count, level, retry):
                 (14, r"(?s)^(.*) is done$", LogLevel::Info),
                 (16, r"(?s)^nested (.*)$", LogLevel::Error),
                 (18, r"(?s)^(.*) left$", LogLevel::Info),
+                (19, r"(?s)^again$", LogLevel::Info),
+                (19, r"(?s)^first$", LogLevel::Info),
                 (21, r"(?s)^bad name given$", LogLevel::Unknown),
             ]
         );
@@ -11932,6 +11948,260 @@ def main(name, count, level, retry):
             pairs(&[("name", "sync"), ("count", "5")])
         );
         assert_eq!(values(6, "bob left"), pairs(&[("name", "bob")]));
+    }
+
+    /// The line, level, and pattern of each statement in `source`.
+    fn found_in(path: &str, source: &str) -> Vec<(usize, LogLevel, String)> {
+        let code = CodeSource::from_string(Path::new(path), source);
+        extract_logging(&[code], &ProgressTracker::new())
+            .pop()
+            .map(|sif| sif.log_statements)
+            .unwrap_or_default()
+            .iter()
+            .map(|s| {
+                let pattern = s.pattern().as_str();
+                let text = pattern.trim_start_matches("(?s)^").trim_end_matches('$');
+                (s.line_no, s.level, text.to_string())
+            })
+            .collect()
+    }
+
+    fn found(expected: &[(usize, LogLevel, &str)]) -> Vec<(usize, LogLevel, String)> {
+        expected
+            .iter()
+            .map(|(line, level, text)| (*line, *level, text.to_string()))
+            .collect()
+    }
+
+    const PYTHON_CHOICE_SOURCE: &str = r#"
+def main(title, migrating, msg, x):
+    logger.error(
+        "Error migrating %s: %s"
+        if migrating  # a comment
+        else "Error setting up %s: %s",
+        title,
+        x
+    )
+    logger.info(("a " "b") if x else msg, title)
+    logger.info(f"one {x}" if x == 1 else ("two %d" % x) if x == 2 else "more")
+    logger.log(logging.WARNING, ("odd" if x % 2 else "even"))
+    logger.info(msg if x else title)
+    logger.info("is %s", "on" if x else "off")
+    parts.append("album" if x else "artist")
+    raise ValueError("too low" if x < 0 else "too high")
+"#;
+
+    #[test]
+    fn test_python_choice() {
+        assert_eq!(
+            found_in("in-mem.py", PYTHON_CHOICE_SOURCE),
+            found(&[
+                (4, LogLevel::Error, "Error migrating (.*): (.*)"),
+                (6, LogLevel::Error, "Error setting up (.*): (.*)"),
+                (10, LogLevel::Info, "a b"),
+                (11, LogLevel::Info, "one (.*)"),
+                (11, LogLevel::Info, "two (.*)"),
+                (11, LogLevel::Info, "more"),
+                (12, LogLevel::Warn, "odd"),
+                (12, LogLevel::Warn, "even"),
+                (14, LogLevel::Info, "is (off|on)"),
+                (16, LogLevel::Unknown, "too low"),
+                (16, LogLevel::Unknown, "too high"),
+            ])
+        );
+        // Both have the values.
+        for (index, line) in [
+            (0, "Error migrating demo: bad"),
+            (1, "Error setting up demo: bad"),
+        ] {
+            assert_eq!(
+                extract_pairs("in-mem.py", PYTHON_CHOICE_SOURCE, index, line),
+                pairs(&[("title", "demo"), ("x", "bad")])
+            );
+        }
+        assert_eq!(
+            extract_pairs("in-mem.py", PYTHON_CHOICE_SOURCE, 4, "two 2"),
+            pairs(&[("x", "2")])
+        );
+    }
+
+    #[test]
+    fn test_python_comment_before_message() {
+        let source = r#"
+def main(name, level):
+    logger.error(  # type: ignore[unreachable]
+        "one %s", name
+    )
+    logger.log(  # why
+        level,  # why not
+        # really
+        "two %s", name
+    )
+    logger.info(  # why
+        "{} three".format(name)
+    )
+    raise ValueError(  # why
+        ("four")
+    )
+"#;
+        assert_eq!(
+            found_in("in-mem.py", source),
+            found(&[
+                (4, LogLevel::Error, "one (.*)"),
+                (9, LogLevel::Unknown, "two (.*)"),
+                (12, LogLevel::Info, "(.*) three"),
+                (15, LogLevel::Unknown, "four"),
+            ])
+        );
+        assert_eq!(
+            extract_pairs("in-mem.py", source, 1, "two bob"),
+            pairs(&[("name", "bob")])
+        );
+    }
+
+    const JAVA_CHOICE_SOURCE: &str = r#"
+class Main {
+  void run(boolean ok, String name, String msg) {
+    logger.info(ok ? "started {}" : "failed {}", name);
+    logger.log(Level.WARNING, ok ? "good " + name : ("bad"));
+    logger.debug(() -> ok ? "lazy yes" : "lazy no");
+    logger.warn(ok ? msg : "only {}", name);
+    logger.info(ok ? msg : name);
+    logger.info("is {}", ok ? "on" : "off");
+    System.setProperty(name, ok ? "x one" : "x two");
+    sql.append(ok ? " AND a" : " AND b");
+    throw new IOException(ok ? "odd state" : "closed");
+  }
+  void values(boolean ok, String msg) {
+    logger.info(MSG, ok ? "aon" : "aoff");
+    logger.info(msg, ok ? "bon" : "boff");
+    logger.info(AUDIT_MARKER, ok ? "marked yes" : "marked no");
+  }
+}
+"#;
+
+    #[test]
+    fn test_java_choice() {
+        assert_eq!(
+            found_in("in-mem.java", JAVA_CHOICE_SOURCE),
+            found(&[
+                (4, LogLevel::Info, "started (.*)"),
+                (4, LogLevel::Info, "failed (.*)"),
+                (5, LogLevel::Warn, "good (.*)"),
+                (5, LogLevel::Warn, "bad"),
+                (6, LogLevel::Debug, "lazy yes"),
+                (6, LogLevel::Debug, "lazy no"),
+                (7, LogLevel::Warn, "only (.*)"),
+                (9, LogLevel::Info, "is (off|on)"),
+                (12, LogLevel::Unknown, "odd state"),
+                (12, LogLevel::Unknown, "closed"),
+                (17, LogLevel::Info, "marked yes"),
+                (17, LogLevel::Info, "marked no"),
+            ])
+        );
+        for (index, line) in [(0, "started db"), (1, "failed db"), (6, "only db")] {
+            assert_eq!(
+                extract_pairs("in-mem.java", JAVA_CHOICE_SOURCE, index, line),
+                pairs(&[("name", "db")])
+            );
+        }
+    }
+
+    #[test]
+    fn test_kotlin_choice() {
+        let source = r#"
+class Main {
+  fun run(ok: Boolean, name: String, msg: String) {
+    logger.info(if (ok) "started $name" else "failed $name")
+    logger.warn(if (ok) { "good {}" } else if (name == "x") "bad {}" else msg, name)
+    logger.debug { if (ok) "lazy yes" else "lazy no" }
+  }
+}
+"#;
+        assert_eq!(
+            found_in("in-mem.kt", source),
+            found(&[
+                (4, LogLevel::Info, "started (.*)"),
+                (4, LogLevel::Info, "failed (.*)"),
+                (5, LogLevel::Warn, "good (.*)"),
+                (5, LogLevel::Warn, "bad (.*)"),
+                (6, LogLevel::Debug, "lazy yes"),
+                (6, LogLevel::Debug, "lazy no"),
+            ])
+        );
+        for (index, line) in [(1, "failed db"), (3, "bad db")] {
+            assert_eq!(
+                extract_pairs("in-mem.kt", source, index, line),
+                pairs(&[("name", "db")])
+            );
+        }
+    }
+
+    #[test]
+    fn test_c_family_choice() {
+        let source = r#"
+void run(bool ok, const char *name) {
+    log_info(ok ? "started %s" : "failed %s", name);
+    log_warn(LOG_CTX, ok ? "good " "one" : ("bad"));
+    log_info("is %s", ok ? "on" : "off");
+    log_info(ok ? name : NULL);
+    log_info(fmt, name, name, ok ? "" : ", which is late");
+    set_mode(ok ? "mode one" : "mode two");
+    log_info(ok ? "began %s" : "ended %s", ok ? "aon" : "aoff");
+    log_info(ok ? "x1 %s" : "x2 %s", ok ? name : "nope");
+    log_info(fmt, ok ? "con" : "coff");
+    log_info(get(ok), n == 1 ? "" : "s");
+    print_error(name, n == 1 ? "x" : "ys");
+    log_info(LOG_FMT, ok ? "don" : "doff");
+    dev_info(&pdev->dev, ok ? "link up" : "link down");
+    snprintf(buf, n, ok ? "yes %s" : "no %s", name);
+    snprintf(buf, n, fmt, ok ? "eon" : "eoff");
+    sprintf(buf, fmt, ok ? "fon" : "foff");
+}
+"#;
+        for path in ["in-mem.c", "in-mem.cpp"] {
+            assert_eq!(
+                found_in(path, source),
+                found(&[
+                    (3, LogLevel::Info, "started (.*)"),
+                    (3, LogLevel::Info, "failed (.*)"),
+                    (4, LogLevel::Warn, "good one"),
+                    (4, LogLevel::Warn, "bad"),
+                    (5, LogLevel::Info, "is (off|on)"),
+                    (9, LogLevel::Info, "began (aoff|aon)"),
+                    (9, LogLevel::Info, "ended (aoff|aon)"),
+                    (10, LogLevel::Info, "x1 (.*)"),
+                    (10, LogLevel::Info, "x2 (.*)"),
+                    (15, LogLevel::Info, "link up"),
+                    (15, LogLevel::Info, "link down"),
+                    (16, LogLevel::Unknown, "yes (.*)"),
+                    (16, LogLevel::Unknown, "no (.*)"),
+                ]),
+                "{path}"
+            );
+            assert_eq!(
+                extract_pairs(path, source, 1, "failed db"),
+                pairs(&[("name", "db")])
+            );
+        }
+    }
+
+    /// A conditional before the message does not make the message a value.
+    #[test]
+    fn test_cpp_message_after_choice() {
+        let source = r#"
+void run(bool ok, int x, int y) {
+    chassert(ok ? x <= y : has(x), fmt::format("Unexpected state {}", x));
+    send(ErrorOrNoticeResponse(ok ? "57014" : "2F000", fmt::format("COPY failed: {}", x)));
+}
+"#;
+        assert_eq!(
+            found_in("in-mem.cpp", source),
+            found(&[
+                (3, LogLevel::Unknown, "Unexpected state (.*)"),
+                (4, LogLevel::Unknown, "COPY failed: (.*)"),
+            ])
+        );
     }
 
     const PYTHON_SOURCE: &str = r#"

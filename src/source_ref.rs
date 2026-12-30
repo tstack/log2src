@@ -535,6 +535,20 @@ impl MessageCategory {
         )
     }
 
+    /// The position of the message in the arguments of a C or C++ call that formats it or makes
+    /// an error with it, like the 2 for `snprintf(buf, n, "...")`, or None if it is not known.
+    pub(crate) fn c_format_position(name: &str) -> Option<usize> {
+        let name = name.rsplit("::").next().unwrap_or(name);
+        match name {
+            "g_strdup_printf" | "g_strdup_vprintf" | "format" | "StrFormat" => Some(0),
+            "snprintf" | "vsnprintf" | "swprintf" | "vswprintf" | "g_snprintf" | "g_vsnprintf" => {
+                Some(2)
+            }
+            "g_set_error" | "g_set_error_literal" => Some(3),
+            _ => Self::is_c_format_call(name).then_some(1),
+        }
+    }
+
     /// Check if a Rust call, by the last part of its name, makes an error or panic with the
     /// message, like `bail!("...")` or `.context("...")`.
     pub(crate) fn is_rust_error_call(name: &str) -> bool {

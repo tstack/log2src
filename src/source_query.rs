@@ -621,493 +621,532 @@ impl<'a> SourceQuery<'a> {
         let mut seen: HashSet<Range<usize>> = HashSet::new();
         let matches = cursor.matches(query, self.tree.root_node(), self.source.as_bytes());
         matches.for_each(|m| {
-            let mut got_string_literal = false;
-            let mut call_name: Option<String> = None;
-            for capture in m.captures {
-                // captures starting with an underscore are only used for predicates
-                if query.capture_names()[capture.index as usize].starts_with('_') {
-                    continue;
-                }
-                let mut child = capture.node;
-                let mut concat_pattern = None;
-                let mut concat_args = vec![];
-                let mut concat_parts = vec![];
-                // Computed on demand since only some captures need them.
-                let mut leading_args: Option<Vec<String>> = None;
-                let mut kind = child.kind();
-                // The argument of the log call that holds the message, which is not the
-                // message itself when it is wrapped, like `String.format("...", x)`.
-                let mut outer = child;
-                // The node whose following siblings are the arguments for the placeholders.
-                let mut args_anchor = None;
-                let mut printf = false;
-                let mut message_format = false;
-                // The name of the call that formats a wrapped message, like `fmt::format`.
-                let mut format_call = None;
-                if let Some(lambda) = outer.parent().filter(|p| p.kind() == "lambda_expression") {
-                    // A Java supplier, like `log.fine(() -> "...")`.
-                    outer = lambda;
-                }
-                if self.source_language == SourceLanguage::Python
-                    && kind == "parenthesized_expression"
-                    && query.capture_names()[capture.index as usize] == "args"
-                {
-                    // A message in its own parentheses, like `log.debug(("a " "b %s"), x)`.
-                    // The parentheses are the argument, so the values follow them.
-                    child = Self::python_unparenthesize(child);
-                    kind = child.kind();
-                    if !Self::is_python_string(child) && !matches!(kind, "binary_operator" | "call")
+            // The messages in an argument that is not a message itself, like the two in
+            // `log.info(ok ? "started {}" : "failed {}", name)`, which are read one at a time
+            // as if each was the argument.
+            let messages = m.captures.iter().find_map(|capture| {
+                matches!(
+                    query.capture_names()[capture.index as usize],
+                    "args" | "arguments"
+                )
+                .then(|| self.wrapped_messages(capture.node))
+                .flatten()
+                .map(|messages| (capture.node, messages))
+            });
+            let passes = messages.as_ref().map_or(1, |(_, messages)| messages.len());
+            for pass in 0..passes {
+                let mut got_string_literal = false;
+                let mut call_name: Option<String> = None;
+                for capture in m.captures {
+                    // captures starting with an underscore are only used for predicates
+                    if query.capture_names()[capture.index as usize].starts_with('_') {
+                        continue;
+                    }
+                    let mut child = capture.node;
+                    let mut concat_pattern = None;
+                    let mut concat_args = vec![];
+                    let mut concat_parts = vec![];
+                    // Computed on demand since only some captures need them.
+                    let mut leading_args: Option<Vec<String>> = None;
+                    let mut kind = child.kind();
+                    // The argument of the log call that holds the message, which is not the
+                    // message itself when it is wrapped, like `String.format("...", x)`.
+                    let mut outer = child;
+                    // The node whose following siblings are the arguments for the placeholders.
+                    let mut args_anchor = None;
+                    let mut printf = false;
+                    let mut message_format = false;
+                    // The name of the call that formats a wrapped message, like `fmt::format`.
+                    let mut format_call = None;
+                    if let Some(lambda) = outer.parent().filter(|p| p.kind() == "lambda_expression")
                     {
+                        // A Java supplier, like `log.fine(() -> "...")`.
+                        outer = lambda;
+                    }
+                    if let Some((_, messages)) =
+                        messages.as_ref().filter(|(arg, _)| *arg == capture.node)
+                    {
+                        if self.source_language.is_c_family()
+                            && !self.is_c_message_position(outer, call_name.as_deref())
+                        {
+                            // A value, like in `log("is %s", on ? "on" : "off")`, since any of
+                            // the arguments can be captured.
+                            break;
+                        }
+                        if self.source_language == SourceLanguage::Java
+                            && Self::is_conditional(outer)
+                            && !self.is_java_message_position(outer)
+                        {
+                            // A value, like in `log.info(MSG, on ? "on" : "off")`.
+                            break;
+                        }
+                        if self.source_language == SourceLanguage::Python
+                            && Self::is_conditional(Self::unparenthesize(capture.node))
+                        {
+                            // Strings are chosen for all sorts of calls, so only keep the ones
+                            // passed to a logging call or an exception.
+                            let leading =
+                                leading_args.get_or_insert_with(|| self.leading_args(outer));
+                            if !Self::is_python_logging(call_name.as_deref(), leading) {
+                                break;
+                            }
+                        }
+                        // The values for the placeholders are after the whole argument.
+                        child = messages[pass];
+                        kind = child.kind();
+                        args_anchor = Some(capture.node);
+                    }
+                    if query.capture_names()[capture.index as usize] == "message-call" {
+                        // A message built by another call, like `fmt::format("...", x)`.
+                        let Some(wrapped) = self.unwrap_message_call(child) else {
+                            break;
+                        };
+                        // Only the first message of a call is used, like other captures.
+                        if self.follows_message(outer, |_| true) {
+                            break;
+                        }
+                        if wrapped.args_anchor != child {
+                            // Not a translation, which only passes the message through.
+                            format_call = child
+                                .child_by_field_name("function")
+                                .map(|function| self.source[function.byte_range()].to_string());
+                        }
+                        child = wrapped.literal;
+                        args_anchor = Some(wrapped.args_anchor);
+                        printf = wrapped.printf;
+                        message_format = wrapped.message_format;
+                        kind = child.kind();
+                        if matches!(kind, "identifier" | "field_access") {
+                            // A format that is a constant, see `unwrap_message_call()`.
+                            kind = "printf_ref";
+                        }
+                    } else if self.source_language.is_c_family()
+                        && self
+                            .follows_message(outer, |arg| self.unwrap_message_call(arg).is_some())
+                    {
+                        // An argument for a wrapped message, like the `"file.txt"` in
+                        // `log(fmt::runtime(_("Loaded {}")), "file.txt")`.
                         break;
                     }
-                    args_anchor = Some(outer);
-                }
-                if query.capture_names()[capture.index as usize] == "message-call" {
-                    // A message built by another call, like `fmt::format("...", x)`.
-                    let Some(wrapped) = self.unwrap_message_call(child) else {
-                        break;
-                    };
-                    // Only the first message of a call is used, like other captures.
-                    if self.follows_message(outer, |_| true) {
-                        break;
+                    // The queries for the other languages already require a logger, or take the
+                    // text for any call, but C++ strings and calls are wrapped like this for
+                    // all sorts of reasons, so only keep the ones passed to a logging call.
+                    if !matches!(
+                        self.source_language,
+                        SourceLanguage::Java | SourceLanguage::Kotlin | SourceLanguage::Python
+                    ) && (outer != capture.node || child != capture.node)
+                    {
+                        // Strings and calls are wrapped like this for all sorts of reasons, so
+                        // only keep the ones passed to a logging call or an error, like a C++
+                        // `throw`.  A message that is formatted for some other call, like
+                        // `report(fmt::format("..."))`, is kept as a message of the format call.
+                        let leading = leading_args.get_or_insert_with(|| self.leading_args(outer));
+                        // The message of a C or C++ call that formats or makes an error, like
+                        // `snprintf(buf, n, _("..."), x)` or `throw X(_("..."))`, is kept too.
+                        if !Self::has_level(call_name.as_deref(), leading)
+                            && !(self.source_language.is_c_family()
+                                && Self::is_c_message_call(call_name.as_deref()))
+                        {
+                            match format_call.take() {
+                                Some(name) => call_name = Some(name),
+                                None => break,
+                            }
+                        }
                     }
-                    if wrapped.args_anchor != child {
-                        // Not a translation, which only passes the message through.
-                        format_call = child
-                            .child_by_field_name("function")
-                            .map(|function| self.source[function.byte_range()].to_string());
+                    if self.source_language == SourceLanguage::Java
+                        && outer == capture.node
+                        && self.is_java_printf_format(child)
+                    {
+                        // A printf-style call, like `System.out.printf("...%n", x)`.  A wrapper is
+                        // only known by its name, so a `{}` in the message means that it is for
+                        // some other method that uses the placeholders of a logger.
+                        printf = !(self.source[child.byte_range()].contains("{}")
+                            && self.is_printf_wrapper_format(child));
                     }
-                    child = wrapped.literal;
-                    args_anchor = Some(wrapped.args_anchor);
-                    printf = wrapped.printf;
-                    message_format = wrapped.message_format;
-                    kind = child.kind();
-                    if matches!(kind, "identifier" | "field_access") {
-                        // A format that is a constant, see `unwrap_message_call()`.
+                    if query.capture_names()[capture.index as usize] == "wrapper-format" {
+                        // An argument of any call, which is only a message if it is the format of a
+                        // method like `logInfo(String format, Object... args)`.
+                        if !self.is_printf_wrapper_format(child) {
+                            break;
+                        }
+                        if matches!(kind, "identifier" | "field_access") {
+                            if !is_constant_name(&self.source[child.byte_range()]) {
+                                break;
+                            }
+                            kind = "wrapper_ref";
+                        }
+                    }
+                    if query.capture_names()[capture.index as usize] == "message-ref" {
+                        // A log message that is a constant defined elsewhere, like
+                        // `log.info(Messages.LOG_STARTING, name)`.
+                        if self.is_message_ref(child) {
+                            kind = "message_ref";
+                        } else if let Some(pieces) = self
+                            .java_followed_pieces(child)
+                            .filter(|_| !self.is_before_message(child))
+                        {
+                            // Or in a local variable, like `log.info(msg)`.
+                            (concat_pattern, concat_args, concat_parts) =
+                                self.java_followed_pattern(pieces);
+                            kind = "binary_expression";
+                        } else {
+                            break;
+                        }
+                    }
+                    if query.capture_names()[capture.index as usize] == "printf-ref" {
+                        // The format of a printf-style call that is a constant, like
+                        // `System.out.printf(FORMAT, x)`.  Unlike a log message, the argument
+                        // after it can be a literal.
+                        // A `String.format()` is only kept when it is wrapped in a log call or an
+                        // exception, like the ones with a literal, which are `message-call`s.
+                        let string_format = child
+                            .parent()
+                            .and_then(|args| args.parent())
+                            .and_then(|call| call.child_by_field_name("object"))
+                            .is_some_and(|object| {
+                                matches!(
+                                    &self.source[object.byte_range()],
+                                    "String" | "java.lang.String"
+                                )
+                            });
+                        if !printf
+                            || string_format
+                            || !is_constant_name(&self.source[child.byte_range()])
+                        {
+                            break;
+                        }
                         kind = "printf_ref";
                     }
-                } else if self.source_language.is_c_family()
-                    && self.follows_message(outer, |arg| self.unwrap_message_call(arg).is_some())
-                {
-                    // An argument for a wrapped message, like the `"file.txt"` in
-                    // `log(fmt::runtime(_("Loaded {}")), "file.txt")`.
-                    break;
-                }
-                // The Java query already requires a logger, but C++ strings and calls are
-                // wrapped like this for all sorts of reasons, so only keep the ones passed to a
-                // logging call.  Parentheses in Python do not change what a string is for.
-                if !matches!(
-                    self.source_language,
-                    SourceLanguage::Java | SourceLanguage::Python
-                ) && (outer != capture.node || child != capture.node)
-                {
-                    // Strings and calls are wrapped like this for all sorts of reasons, so
-                    // only keep the ones passed to a logging call or an error, like a C++
-                    // `throw`.  A message that is formatted for some other call, like
-                    // `report(fmt::format("..."))`, is kept as a message of the format call.
-                    let leading = leading_args.get_or_insert_with(|| self.leading_args(outer));
-                    // The message of a C or C++ call that formats or makes an error, like
-                    // `snprintf(buf, n, _("..."), x)` or `throw X(_("..."))`, is kept too.
-                    if !Self::has_level(call_name.as_deref(), leading)
-                        && !(self.source_language.is_c_family()
-                            && Self::is_c_message_call(call_name.as_deref()))
-                    {
-                        match format_call.take() {
-                            Some(name) => call_name = Some(name),
+                    let mut raw = false;
+                    // The string-literal in a C++ user-defined literal, like lnav's `"error"_error`,
+                    // which is used for the range of the message, since the suffix is not part of
+                    // the text.  The literal itself is the argument, so it is used for the rest.
+                    let mut literal_node = None;
+                    if kind == "user_defined_literal" {
+                        match Self::user_defined_string(child) {
+                            Some(inner) => {
+                                literal_node = Some(inner);
+                                kind = inner.kind();
+                            }
+                            // A number with a suffix, like `10_ms`.
                             None => break,
                         }
                     }
-                }
-                if self.source_language == SourceLanguage::Java
-                    && outer == capture.node
-                    && self.is_java_printf_format(child)
-                {
-                    // A printf-style call, like `System.out.printf("...%n", x)`.  A wrapper is
-                    // only known by its name, so a `{}` in the message means that it is for
-                    // some other method that uses the placeholders of a logger.
-                    printf = !(self.source[child.byte_range()].contains("{}")
-                        && self.is_printf_wrapper_format(child));
-                }
-                if query.capture_names()[capture.index as usize] == "wrapper-format" {
-                    // An argument of any call, which is only a message if it is the format of a
-                    // method like `logInfo(String format, Object... args)`.
-                    if !self.is_printf_wrapper_format(child) {
-                        break;
-                    }
-                    if matches!(kind, "identifier" | "field_access") {
-                        if !is_constant_name(&self.source[child.byte_range()]) {
-                            break;
+                    if self.source_language == SourceLanguage::Rust && kind == "token_tree" {
+                        // The arguments of a `concat!` used as the format string.
+                        match self.rust_concat_pattern(child) {
+                            Some(pattern) => concat_pattern = Some(pattern),
+                            None => break,
                         }
-                        kind = "wrapper_ref";
+                        kind = "string_literal";
                     }
-                }
-                if query.capture_names()[capture.index as usize] == "message-ref" {
-                    // A log message that is a constant defined elsewhere, like
-                    // `log.info(Messages.LOG_STARTING, name)`.
-                    if self.is_message_ref(child) {
-                        kind = "message_ref";
-                    } else if let Some(pieces) = self
-                        .java_followed_pieces(child)
-                        .filter(|_| !self.is_before_message(child))
-                    {
-                        // Or in a local variable, like `log.info(msg)`.
-                        (concat_pattern, concat_args, concat_parts) =
-                            self.java_followed_pattern(pieces);
-                        kind = "binary_expression";
-                    } else {
-                        break;
-                    }
-                }
-                if query.capture_names()[capture.index as usize] == "printf-ref" {
-                    // The format of a printf-style call that is a constant, like
-                    // `System.out.printf(FORMAT, x)`.  Unlike a log message, the argument
-                    // after it can be a literal.
-                    // A `String.format()` is only kept when it is wrapped in a log call or an
-                    // exception, like the ones with a literal, which are `message-call`s.
-                    let string_format = child
-                        .parent()
-                        .and_then(|args| args.parent())
-                        .and_then(|call| call.child_by_field_name("object"))
-                        .is_some_and(|object| {
-                            matches!(
-                                &self.source[object.byte_range()],
-                                "String" | "java.lang.String"
-                            )
-                        });
-                    if !printf
-                        || string_format
-                        || !is_constant_name(&self.source[child.byte_range()])
-                    {
-                        break;
-                    }
-                    kind = "printf_ref";
-                }
-                let mut raw = false;
-                // The string-literal in a C++ user-defined literal, like lnav's `"error"_error`,
-                // which is used for the range of the message, since the suffix is not part of
-                // the text.  The literal itself is the argument, so it is used for the rest.
-                let mut literal_node = None;
-                if kind == "user_defined_literal" {
-                    match Self::user_defined_string(child) {
-                        Some(inner) => {
-                            literal_node = Some(inner);
-                            kind = inner.kind();
-                        }
-                        // A number with a suffix, like `10_ms`.
-                        None => break,
-                    }
-                }
-                if self.source_language == SourceLanguage::Rust && kind == "token_tree" {
-                    // The arguments of a `concat!` used as the format string.
-                    match self.rust_concat_pattern(child) {
-                        Some(pattern) => concat_pattern = Some(pattern),
-                        None => break,
-                    }
-                    kind = "string_literal";
-                }
-                if self.source_language == SourceLanguage::Cpp && kind == "raw_string_literal" {
-                    // Raw strings are used for all sorts of things, like JSON and usage text,
-                    // so only keep the ones passed to a logging call or used for a message.
-                    let leading = leading_args.get_or_insert_with(|| self.leading_args(outer));
-                    if !Self::has_level(call_name.as_deref(), leading)
-                        && !Self::is_c_message_call(call_name.as_deref())
-                    {
-                        break;
-                    }
-                    // The contents of a raw string, like `R"(...)"`, are used as-is.
-                    let raw_node = literal_node.unwrap_or(child);
-                    let mut cursor = raw_node.walk();
-                    let content = raw_node
-                        .named_children(&mut cursor)
-                        .find(|piece| piece.kind() == "raw_string_content")
-                        .map_or("", |piece| &self.source[piece.byte_range()]);
-                    concat_pattern = Some(content.to_string());
-                    raw = true;
-                    kind = "string_literal";
-                }
-                if self.source_language == SourceLanguage::Python
-                    && matches!(kind, "binary_operator" | "call")
-                    && query.capture_names()[capture.index as usize] == "args"
-                {
-                    // A message that is formatted before it is logged, like `"..." % args`.
-                    // Strings are built like this for all sorts of calls, so only keep the
-                    // ones passed to a logging call or an exception.
-                    let leading = leading_args.get_or_insert_with(|| self.leading_args(outer));
-                    if !Self::has_level(call_name.as_deref(), leading)
-                        && !call_name
-                            .as_deref()
-                            .is_some_and(MessageCategory::is_exception_call)
-                    {
-                        break;
-                    }
-                    match self.python_expr_pattern(child, Self::has_python_format_args(outer)) {
-                        Some((pattern, args)) => {
-                            concat_pattern = Some(pattern);
-                            concat_args = args;
-                        }
-                        None => break,
-                    }
-                    kind = "string";
-                }
-                match kind {
-                    "message_ref" | "printf_ref" | "wrapper_ref" => {
-                        got_string_literal = true;
-                    }
-                    "string_literal" | "string" | "concatenated_string" | "binary_expression" => {
-                        if self.source_language.is_c_family()
-                            && !Self::in_function_body(child)
-                            && !Self::is_method_arg(child)
-                        {
-                            // Calls at file scope are macros like TEST_CASE("...") or
-                            // _Pragma("...") and not log statements.  A method can not be one
-                            // of those, like the `.with_description("...")` of a builder that
-                            // initializes a static.
-                            break;
-                        }
-                        if child.kind() == "concatenated_string"
-                            && self.source_language.is_c_family()
-                        {
-                            match self.concatenated_pattern(child) {
-                                Some((pattern, args)) => {
-                                    concat_pattern = Some(pattern);
-                                    concat_args = args;
-                                }
-                                None => break,
-                            }
-                        }
-                        if child.kind() == "string_literal"
-                            && self.source_language == SourceLanguage::Kotlin
-                        {
-                            match self.kotlin_pattern(child) {
-                                Some((pattern, args)) => {
-                                    concat_pattern = Some(pattern);
-                                    concat_args = args;
-                                }
-                                None => break,
-                            }
-                        }
-                        if child.kind() == "binary_expression"
-                            && self.source_language.is_c_family()
-                            && !Self::has_level(
-                                call_name.as_deref(),
-                                leading_args.get_or_insert_with(|| self.leading_args(outer)),
-                            )
+                    if self.source_language == SourceLanguage::Cpp && kind == "raw_string_literal" {
+                        // Raw strings are used for all sorts of things, like JSON and usage text,
+                        // so only keep the ones passed to a logging call or used for a message.
+                        let leading = leading_args.get_or_insert_with(|| self.leading_args(outer));
+                        if !Self::has_level(call_name.as_deref(), leading)
                             && !Self::is_c_message_call(call_name.as_deref())
                         {
-                            // C++ strings are concatenated for all sorts of calls, like paths
-                            // and option names, so only keep the ones passed to a logging call
-                            // or used for a message.
                             break;
                         }
-                        // The variables of a printf-style format are values, not more of it.
-                        let followed = (child.kind() == "binary_expression"
-                            && self.source_language == SourceLanguage::Java
-                            && !printf
-                            && (call_name
-                                .as_deref()
-                                .is_some_and(MessageCategory::is_exception_call)
-                                || Self::has_level(
-                                    call_name.as_deref(),
-                                    leading_args.get_or_insert_with(|| self.leading_args(outer)),
-                                )))
-                        .then(|| self.java_followed_pieces(child))
-                        .flatten();
-                        let unquoted = message_format
-                            .then(|| self.unquoted_pieces(child, followed.as_deref()))
-                            .flatten();
-                        if let Some(pieces) = unquoted.or(followed) {
-                            (concat_pattern, concat_args, concat_parts) =
-                                self.java_followed_pattern(pieces);
-                        } else if child.kind() == "binary_expression" {
-                            let concat = match self.source_language {
-                                SourceLanguage::Kotlin => self.kotlin_concat_pattern(child),
-                                _ => self.concat_pattern(child),
-                            };
-                            match concat {
-                                Some((pattern, args)) => {
-                                    concat_pattern = Some(pattern);
-                                    concat_args = args;
-                                    concat_parts = self.constant_concat_parts(child);
-                                }
-                                None => break,
-                            }
+                        // The contents of a raw string, like `R"(...)"`, are used as-is.
+                        let raw_node = literal_node.unwrap_or(child);
+                        let mut cursor = raw_node.walk();
+                        let content = raw_node
+                            .named_children(&mut cursor)
+                            .find(|piece| piece.kind() == "raw_string_content")
+                            .map_or("", |piece| &self.source[piece.byte_range()]);
+                        concat_pattern = Some(content.to_string());
+                        raw = true;
+                        kind = "string_literal";
+                    }
+                    if self.source_language == SourceLanguage::Python
+                        && matches!(kind, "binary_operator" | "call")
+                        && query.capture_names()[capture.index as usize] == "args"
+                    {
+                        // A message that is formatted before it is logged, like `"..." % args`.
+                        // Strings are built like this for all sorts of calls, so only keep the
+                        // ones passed to a logging call or an exception.
+                        let leading = leading_args.get_or_insert_with(|| self.leading_args(outer));
+                        if !Self::is_python_logging(call_name.as_deref(), leading) {
+                            break;
                         }
-                        if printf {
-                            // A Java `String.format()` message, so the printf-style
-                            // conversions need to become placeholders.
-                            let has_exprs = concat_args
-                                .iter()
-                                .any(|(arg, _)| matches!(arg, FormatArgument::Named(_)));
-                            if has_exprs {
-                                // Concatenated expressions would mix the two kinds of
-                                // placeholders, so only keep a message for a wrapper that has
-                                // no conversions, like `logInfo("Loaded " + name)`.
-                                if !self.is_printf_wrapper_format(child)
-                                    || concat_pattern.as_ref().is_some_and(|p| p.contains('%'))
-                                {
-                                    break;
-                                }
-                            } else {
-                                // The constants would have to be resolved before the
-                                // conversions are found, which is not done.
-                                concat_parts.clear();
-                                let Some(text) = concat_pattern
-                                    .take()
-                                    .map(Cow::Owned)
-                                    .or_else(|| self.string_contents(child))
-                                else {
-                                    break;
-                                };
-                                let (pattern, args) = printf_to_placeholders(&text);
+                        match self.python_expr_pattern(child, Self::has_python_format_args(outer)) {
+                            Some((pattern, args)) => {
                                 concat_pattern = Some(pattern);
                                 concat_args = args;
                             }
+                            None => break,
                         }
-                        // only return results after the format string literal, other captures
-                        // are not relevant.
-                        got_string_literal = true;
+                        kind = "string";
                     }
-                    _ => {
-                        if !got_string_literal {
-                            // remember the name of the logging call so the log level can be
-                            // derived from it.
-                            let range = capture.node.byte_range();
-                            call_name = Some(
-                                self.special_call_name(capture.node)
-                                    .unwrap_or_else(|| self.source[range].to_string()),
-                            );
-                            continue;
+                    match kind {
+                        "message_ref" | "printf_ref" | "wrapper_ref" => {
+                            got_string_literal = true;
                         }
-                    }
-                }
-                let mut arg_start: Option<(usize, Point)> = None;
-
-                if !seen.insert(child.byte_range()) {
-                    break;
-                }
-                if filter_idx.is_none() || filter_idx.is_some_and(|f| f == capture.index) {
-                    let anchor = Self::statement_anchor(outer);
-                    let (name, qualified_name) = self.names(anchor);
-                    let block_id = self.block_id(anchor);
-                    let qr_index = results.len();
-                    let mut range = literal_node.unwrap_or(child).range();
-                    if let Some(prefix) = Self::concat_error_prefix(child) {
-                        range.start_byte = prefix.start_byte();
-                        range.start_point = prefix.start_position();
-                    }
-                    if let Some(close) = self.trailing_macro_call_paren(child) {
-                        // The `)` of a macro call at the end, like `"x " ANSI_BOLD("%d")`.
-                        range.end_byte = close + 1;
-                        range.end_point = Point::new(
-                            range.end_point.row,
-                            range.end_point.column + (close + 1 - child.end_byte()),
-                        );
-                    }
-                    results.push(QueryResult {
-                        kind: kind.to_string(),
-                        range,
-                        name: name.clone(),
-                        qualified_name: qualified_name.clone(),
-                        block_id,
-                        pattern: concat_pattern.take(),
-                        args: std::mem::take(&mut concat_args),
-                        raw,
-                        value_kind: ValueKind::Any,
-                        value_choices: vec![],
-                        call_name: call_name.clone(),
-                        leading_args: leading_args
-                            .take()
-                            .unwrap_or_else(|| self.leading_args(outer)),
-                        arg_position: self.arg_position(outer),
-                        concat_parts: std::mem::take(&mut concat_parts),
-                        continuations: vec![],
-                        category: None,
-                    });
-                    let message = child;
-                    if let Some(anchor) = args_anchor {
-                        child = anchor;
-                    }
-                    if self.source_language == SourceLanguage::Python
-                        && Self::is_python_string(message)
-                    {
-                        let format_args = Self::has_python_format_args(child);
-                        let (pattern, args) = self.python_pattern(message, format_args);
-                        // Mapping keys formatted by `logging`, like
-                        // `logger.info("%(user)s left", {"user": name})`.
-                        let (pattern, args) = format_args
-                            .then(|| self.python_logging_mapping(child, &pattern))
-                            .flatten()
-                            .unwrap_or((pattern, args));
-                        results[qr_index].pattern = Some(pattern);
-                        results[qr_index].args = args;
-                    }
-                    if let Some(parent) = child.parent().filter(|p| p.kind() == "value_argument") {
-                        // Kotlin wraps each argument, so the separators are the wrapper's
-                        // siblings.
-                        child = parent;
-                    }
-                    // The expressions between the current separators.
-                    let mut arg_nodes: Vec<Node> = vec![];
-                    while let Some(next_child) = child.next_sibling() {
-                        if matches!(next_child.kind(), "," | ")") {
-                            let value_kind = match (arg_start, &arg_nodes[..]) {
-                                // The arguments of a Rust macro are tokens, not expressions.
-                                (Some(start), _)
-                                    if next_child
-                                        .parent()
-                                        .is_some_and(|p| p.kind() == "token_tree") =>
-                                {
-                                    ValueKind::from_rust_tokens(
-                                        &self.source[start.0..next_child.start_byte()],
-                                    )
-                                }
-                                (_, [node]) => self.value_kind(*node),
-                                _ => ValueKind::Any,
-                            };
-                            let value_choices = match &arg_nodes[..] {
-                                [node] => value_kind::value_choices(
-                                    self.source_language,
-                                    *node,
-                                    self.source,
-                                ),
-                                _ => vec![],
-                            };
-                            arg_nodes.clear();
-                            if let Some(start) = arg_start {
-                                if start.0 < next_child.start_byte() {
-                                    results.push(QueryResult {
-                                        kind: "args".to_string(),
-                                        range: TSRange {
-                                            start_byte: start.0,
-                                            start_point: start.1,
-                                            end_byte: next_child.start_byte(),
-                                            end_point: next_child.start_position(),
-                                        },
-                                        name: name.clone(),
-                                        qualified_name: qualified_name.clone(),
-                                        block_id,
-                                        pattern: None,
-                                        args: vec![],
-                                        raw: false,
-                                        value_kind,
-                                        value_choices,
-                                        call_name: None,
-                                        leading_args: vec![],
-                                        arg_position: None,
-                                        concat_parts: vec![],
-                                        continuations: vec![],
-                                        category: None,
-                                    });
+                        "string_literal"
+                        | "string"
+                        | "concatenated_string"
+                        | "binary_expression" => {
+                            if self.source_language.is_c_family()
+                                && !Self::in_function_body(child)
+                                && !Self::is_method_arg(child)
+                            {
+                                // Calls at file scope are macros like TEST_CASE("...") or
+                                // _Pragma("...") and not log statements.  A method can not be one
+                                // of those, like the `.with_description("...")` of a builder that
+                                // initializes a static.
+                                break;
+                            }
+                            if child.kind() == "concatenated_string"
+                                && self.source_language.is_c_family()
+                            {
+                                match self.concatenated_pattern(child) {
+                                    Some((pattern, args)) => {
+                                        concat_pattern = Some(pattern);
+                                        concat_args = args;
+                                    }
+                                    None => break,
                                 }
                             }
-                            arg_start = Some((next_child.end_byte(), next_child.end_position()));
-                        } else if arg_start.is_some()
-                            && next_child.is_named()
-                            && !next_child.kind().contains("comment")
-                        {
-                            arg_nodes.push(next_child);
+                            if child.kind() == "string_literal"
+                                && self.source_language == SourceLanguage::Kotlin
+                            {
+                                match self.kotlin_pattern(child) {
+                                    Some((pattern, args)) => {
+                                        concat_pattern = Some(pattern);
+                                        concat_args = args;
+                                    }
+                                    None => break,
+                                }
+                            }
+                            if child.kind() == "binary_expression"
+                                && self.source_language.is_c_family()
+                                && !Self::has_level(
+                                    call_name.as_deref(),
+                                    leading_args.get_or_insert_with(|| self.leading_args(outer)),
+                                )
+                                && !Self::is_c_message_call(call_name.as_deref())
+                            {
+                                // C++ strings are concatenated for all sorts of calls, like paths
+                                // and option names, so only keep the ones passed to a logging call
+                                // or used for a message.
+                                break;
+                            }
+                            // The variables of a printf-style format are values, not more of it.
+                            let followed = (child.kind() == "binary_expression"
+                                && self.source_language == SourceLanguage::Java
+                                && !printf
+                                && (call_name
+                                    .as_deref()
+                                    .is_some_and(MessageCategory::is_exception_call)
+                                    || Self::has_level(
+                                        call_name.as_deref(),
+                                        leading_args
+                                            .get_or_insert_with(|| self.leading_args(outer)),
+                                    )))
+                            .then(|| self.java_followed_pieces(child))
+                            .flatten();
+                            let unquoted = message_format
+                                .then(|| self.unquoted_pieces(child, followed.as_deref()))
+                                .flatten();
+                            if let Some(pieces) = unquoted.or(followed) {
+                                (concat_pattern, concat_args, concat_parts) =
+                                    self.java_followed_pattern(pieces);
+                            } else if child.kind() == "binary_expression" {
+                                let concat = match self.source_language {
+                                    SourceLanguage::Kotlin => self.kotlin_concat_pattern(child),
+                                    _ => self.concat_pattern(child),
+                                };
+                                match concat {
+                                    Some((pattern, args)) => {
+                                        concat_pattern = Some(pattern);
+                                        concat_args = args;
+                                        concat_parts = self.constant_concat_parts(child);
+                                    }
+                                    None => break,
+                                }
+                            }
+                            if printf {
+                                // A Java `String.format()` message, so the printf-style
+                                // conversions need to become placeholders.
+                                let has_exprs = concat_args
+                                    .iter()
+                                    .any(|(arg, _)| matches!(arg, FormatArgument::Named(_)));
+                                if has_exprs {
+                                    // Concatenated expressions would mix the two kinds of
+                                    // placeholders, so only keep a message for a wrapper that has
+                                    // no conversions, like `logInfo("Loaded " + name)`.
+                                    if !self.is_printf_wrapper_format(child)
+                                        || concat_pattern.as_ref().is_some_and(|p| p.contains('%'))
+                                    {
+                                        break;
+                                    }
+                                } else {
+                                    // The constants would have to be resolved before the
+                                    // conversions are found, which is not done.
+                                    concat_parts.clear();
+                                    let Some(text) = concat_pattern
+                                        .take()
+                                        .map(Cow::Owned)
+                                        .or_else(|| self.string_contents(child))
+                                    else {
+                                        break;
+                                    };
+                                    let (pattern, args) = printf_to_placeholders(&text);
+                                    concat_pattern = Some(pattern);
+                                    concat_args = args;
+                                }
+                            }
+                            // only return results after the format string literal, other captures
+                            // are not relevant.
+                            got_string_literal = true;
                         }
-                        child = next_child;
+                        _ => {
+                            if !got_string_literal {
+                                // remember the name of the logging call so the log level can be
+                                // derived from it.
+                                let range = capture.node.byte_range();
+                                call_name = Some(
+                                    self.special_call_name(capture.node)
+                                        .unwrap_or_else(|| self.source[range].to_string()),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    let mut arg_start: Option<(usize, Point)> = None;
+
+                    if !seen.insert(child.byte_range()) {
+                        break;
+                    }
+                    if filter_idx.is_none() || filter_idx.is_some_and(|f| f == capture.index) {
+                        let anchor = Self::statement_anchor(outer);
+                        let (name, qualified_name) = self.names(anchor);
+                        let block_id = self.block_id(anchor);
+                        let qr_index = results.len();
+                        let mut range = literal_node.unwrap_or(child).range();
+                        if let Some(prefix) = Self::concat_error_prefix(child) {
+                            range.start_byte = prefix.start_byte();
+                            range.start_point = prefix.start_position();
+                        }
+                        if let Some(close) = self.trailing_macro_call_paren(child) {
+                            // The `)` of a macro call at the end, like `"x " ANSI_BOLD("%d")`.
+                            range.end_byte = close + 1;
+                            range.end_point = Point::new(
+                                range.end_point.row,
+                                range.end_point.column + (close + 1 - child.end_byte()),
+                            );
+                        }
+                        results.push(QueryResult {
+                            kind: kind.to_string(),
+                            range,
+                            name: name.clone(),
+                            qualified_name: qualified_name.clone(),
+                            block_id,
+                            pattern: concat_pattern.take(),
+                            args: std::mem::take(&mut concat_args),
+                            raw,
+                            value_kind: ValueKind::Any,
+                            value_choices: vec![],
+                            call_name: call_name.clone(),
+                            leading_args: leading_args
+                                .take()
+                                .unwrap_or_else(|| self.leading_args(outer)),
+                            arg_position: self.arg_position(outer),
+                            concat_parts: std::mem::take(&mut concat_parts),
+                            continuations: vec![],
+                            category: None,
+                        });
+                        let message = child;
+                        if let Some(anchor) = args_anchor {
+                            child = anchor;
+                        }
+                        if self.source_language == SourceLanguage::Python
+                            && Self::is_python_string(message)
+                        {
+                            let format_args = Self::has_python_format_args(child);
+                            let (pattern, args) = self.python_pattern(message, format_args);
+                            // Mapping keys formatted by `logging`, like
+                            // `logger.info("%(user)s left", {"user": name})`.
+                            let (pattern, args) = format_args
+                                .then(|| self.python_logging_mapping(child, &pattern))
+                                .flatten()
+                                .unwrap_or((pattern, args));
+                            results[qr_index].pattern = Some(pattern);
+                            results[qr_index].args = args;
+                        }
+                        if let Some(parent) =
+                            child.parent().filter(|p| p.kind() == "value_argument")
+                        {
+                            // Kotlin wraps each argument, so the separators are the wrapper's
+                            // siblings.
+                            child = parent;
+                        }
+                        // The expressions between the current separators.
+                        let mut arg_nodes: Vec<Node> = vec![];
+                        while let Some(next_child) = child.next_sibling() {
+                            if matches!(next_child.kind(), "," | ")") {
+                                let value_kind = match (arg_start, &arg_nodes[..]) {
+                                    // The arguments of a Rust macro are tokens, not expressions.
+                                    (Some(start), _)
+                                        if next_child
+                                            .parent()
+                                            .is_some_and(|p| p.kind() == "token_tree") =>
+                                    {
+                                        ValueKind::from_rust_tokens(
+                                            &self.source[start.0..next_child.start_byte()],
+                                        )
+                                    }
+                                    (_, [node]) => self.value_kind(*node),
+                                    _ => ValueKind::Any,
+                                };
+                                let value_choices = match &arg_nodes[..] {
+                                    [node] => value_kind::value_choices(
+                                        self.source_language,
+                                        *node,
+                                        self.source,
+                                    ),
+                                    _ => vec![],
+                                };
+                                arg_nodes.clear();
+                                if let Some(start) = arg_start {
+                                    if start.0 < next_child.start_byte() {
+                                        results.push(QueryResult {
+                                            kind: "args".to_string(),
+                                            range: TSRange {
+                                                start_byte: start.0,
+                                                start_point: start.1,
+                                                end_byte: next_child.start_byte(),
+                                                end_point: next_child.start_position(),
+                                            },
+                                            name: name.clone(),
+                                            qualified_name: qualified_name.clone(),
+                                            block_id,
+                                            pattern: None,
+                                            args: vec![],
+                                            raw: false,
+                                            value_kind,
+                                            value_choices,
+                                            call_name: None,
+                                            leading_args: vec![],
+                                            arg_position: None,
+                                            concat_parts: vec![],
+                                            continuations: vec![],
+                                            category: None,
+                                        });
+                                    }
+                                }
+                                arg_start =
+                                    Some((next_child.end_byte(), next_child.end_position()));
+                            } else if arg_start.is_some()
+                                && next_child.is_named()
+                                && !next_child.kind().contains("comment")
+                            {
+                                arg_nodes.push(next_child);
+                            }
+                            child = next_child;
+                        }
                     }
                 }
             }
@@ -1217,9 +1256,7 @@ impl<'a> SourceQuery<'a> {
             next = arg.next_named_sibling();
         }
         match values[..] {
-            [mapping] => {
-                self.python_mapping_pattern(template, Self::python_unparenthesize(mapping))
-            }
+            [mapping] => self.python_mapping_pattern(template, Self::unparenthesize(mapping)),
             _ => None,
         }
     }
@@ -1227,7 +1264,7 @@ impl<'a> SourceQuery<'a> {
     /// The results for one assignment, see [`Self::python_message_vars`].
     fn python_message_var(&self, assignment: Node<'a>) -> Option<Vec<QueryResult>> {
         let left = assignment.child_by_field_name("left")?;
-        let value = Self::python_unparenthesize(assignment.child_by_field_name("right")?);
+        let value = Self::unparenthesize(assignment.child_by_field_name("right")?);
         if !(Self::is_python_string(value) || matches!(value.kind(), "binary_operator" | "call")) {
             return None;
         }
@@ -2841,7 +2878,7 @@ impl<'a> SourceQuery<'a> {
         right: Node,
         format_args: bool,
     ) -> Option<(String, Vec<Arg>)> {
-        let right = Self::python_unparenthesize(right);
+        let right = Self::unparenthesize(right);
         let left_text = &self.source[left.byte_range()];
         if !Self::is_python_string(left) || (format_args && left_text.contains("%%")) {
             return None;
@@ -3096,7 +3133,7 @@ impl<'a> SourceQuery<'a> {
             let followed = (depth < Self::MAX_FOLLOWED)
                 .then(|| self.python_local_value(curr))
                 .flatten()
-                .and_then(|value| text_pattern(Self::python_unparenthesize(value), depth + 1));
+                .and_then(|value| text_pattern(Self::unparenthesize(value), depth + 1));
             has_text |= followed.is_some() || Self::is_python_string(curr);
             if let Some((piece, piece_args, piece_interpolated)) =
                 followed.or_else(|| text_pattern(curr, depth))
@@ -3223,12 +3260,80 @@ impl<'a> SourceQuery<'a> {
     }
 
     fn python_arg(&self, node: Node) -> FormatArgument {
-        let node = Self::python_unparenthesize(node);
+        let node = Self::unparenthesize(node);
         FormatArgument::Named(normalize_expr(&self.source[node.byte_range()]))
     }
 
+    /// The messages in the argument of a call that wraps them: the branches of a conditional,
+    /// like `ok ? "started {}" : "failed {}"`, or, in Python, the one in its own parentheses,
+    /// like `("a long " "message")`.  The branches that are not text, like a variable, are left
+    /// out.  Returns `None` if `arg` is not one of these.
+    fn wrapped_messages(&self, arg: Node<'a>) -> Option<Vec<Node<'a>>> {
+        if !Self::is_conditional(arg) && arg.kind() != "parenthesized_expression" {
+            return None;
+        }
+        let mut messages = vec![];
+        self.add_branch_messages(arg, &mut messages);
+        Some(messages)
+    }
+
+    /// Whether a Python call, given the arguments before the message, logs it or makes an
+    /// exception with it.
+    fn is_python_logging(call_name: Option<&str>, leading_args: &[String]) -> bool {
+        Self::has_level(call_name, leading_args)
+            || call_name.is_some_and(MessageCategory::is_exception_call)
+    }
+
+    fn is_conditional(node: Node) -> bool {
+        matches!(
+            node.kind(),
+            // Java, then C, C++, and Python, and then Kotlin
+            "ternary_expression" | "conditional_expression" | "if_expression"
+        )
+    }
+
+    fn add_branch_messages(&self, node: Node<'a>, messages: &mut Vec<Node<'a>>) {
+        let node = Self::unparenthesize(node);
+        if Self::is_conditional(node) {
+            let children = Self::non_comments(node);
+            let branches = if self.source_language == SourceLanguage::Python {
+                // `consequence if condition else alternative`, without field names.
+                children.into_iter().step_by(2).collect()
+            } else {
+                let condition = node.child_by_field_name("condition");
+                children
+                    .into_iter()
+                    .filter(|child| Some(*child) != condition)
+                    .collect::<Vec<_>>()
+            };
+            for branch in branches {
+                self.add_branch_messages(branch, messages);
+            }
+            return;
+        }
+        if node.kind() == "block" {
+            // The branch of a Kotlin `if`, which has the value of the last expression.
+            if let Some(last) = Self::non_comments(node).last() {
+                self.add_branch_messages(*last, messages);
+            }
+            return;
+        }
+        let is_message = match node.kind() {
+            "string" | "string_literal" | "concatenated_string" => true,
+            "raw_string_literal" | "user_defined_literal" => {
+                self.source_language == SourceLanguage::Cpp
+            }
+            "binary_expression" => self.source_language != SourceLanguage::C,
+            "binary_operator" | "call" => self.source_language == SourceLanguage::Python,
+            _ => false,
+        };
+        if is_message {
+            messages.push(node);
+        }
+    }
+
     /// Strip the parentheses around an expression, like `(x)`.
-    fn python_unparenthesize(mut node: Node) -> Node {
+    fn unparenthesize(mut node: Node) -> Node {
         while node.kind() == "parenthesized_expression" {
             let mut cursor = node.walk();
             let Some(inner) = node
@@ -3567,6 +3672,80 @@ impl<'a> SourceQuery<'a> {
         ) || Self::user_defined_string(node).is_some()
             || (node.kind() == "binary_expression" && self.concat_pattern(node).is_some())
             || self.unwrap_message_call(node).is_some()
+    }
+
+    /// Check if a C or C++ argument that is a conditional can be the message of its call, going
+    /// by the arguments before it.  The message can be a variable, like in
+    /// `log_info(fmt, on ? "on" : "off")`, which makes the conditional a value, so the arguments
+    /// before it have to be ones that are known to not be a message.
+    fn is_c_message_position(&self, arg: Node<'a>, call_name: Option<&str>) -> bool {
+        if self.follows_message(arg, |_| true) {
+            return false;
+        }
+        if let Some(position) = call_name.and_then(MessageCategory::c_format_position) {
+            return self.arg_position(arg) == Some(position);
+        }
+        let mut prev = arg.prev_named_sibling();
+        while let Some(node) = prev {
+            if !node.kind().contains("comment") && !self.is_c_log_context(node) {
+                return false;
+            }
+            prev = node.prev_named_sibling();
+        }
+        true
+    }
+
+    /// Check if a C or C++ argument is one that comes before the message in a logging call, like
+    /// a level, the `LOG_CTX` in `log_warn(LOG_CTX, "...")`, or the `&pdev->dev` in
+    /// `dev_info(&pdev->dev, "...")`, and cannot be the message itself.
+    fn is_c_log_context(&self, node: Node) -> bool {
+        let text = &self.source[node.byte_range()];
+        match node.kind() {
+            "number_literal" | "true" | "false" | "null" | "this" => true,
+            "pointer_expression" => text.starts_with('&'),
+            "identifier" | "qualified_identifier" | "field_expression" => {
+                let name = text
+                    .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or(text);
+                LogLevel::from_level_arg(text).is_some()
+                    || matches!(
+                        name,
+                        "stderr"
+                            | "stdout"
+                            | "dev"
+                            | "netdev"
+                            | "ctx"
+                            | "context"
+                            | "log"
+                            | "logger"
+                    )
+                    || (is_constant_name(name)
+                        && !name
+                            .split('_')
+                            .any(|word| matches!(word, "FMT" | "FORMAT" | "MSG" | "MESSAGE")))
+            }
+            _ => false,
+        }
+    }
+
+    /// Check if a Java argument that is a conditional can be the message of its call.  The
+    /// argument before it can be the message, like in `log.info(MSG, on ? "on" : "off")`, unless
+    /// the method is `log()`, which takes a level first, or it is named like a level or marker.
+    fn is_java_message_position(&self, arg: Node) -> bool {
+        let Some(args) = arg.parent().filter(|p| p.kind() == "argument_list") else {
+            return true;
+        };
+        let first = match Self::non_comments(args).first() {
+            Some(first) if *first != arg => *first,
+            _ => return true,
+        };
+        let text = &self.source[first.byte_range()];
+        text.starts_with("Level.")
+            || text.to_ascii_lowercase().contains("marker")
+            || args
+                .parent()
+                .is_some_and(|call| self.field_text(call, "name") == Some("log"))
     }
 
     /// Check if an argument before `arg` is a message that matches `predicate`.
