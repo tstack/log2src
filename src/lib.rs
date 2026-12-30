@@ -240,7 +240,7 @@ impl Cache {
 
 /// The revision of what extraction produces, which is bumped whenever that changes.  A cache
 /// database keeps what each revision extracted separately, and only this one's are used.
-pub const CACHE_REVISION: u32 = 85;
+pub const CACHE_REVISION: u32 = 86;
 
 /// A log statement and the file it is in, which has the details shared by all of the
 /// statements in the file.  This is what the matching API returns, and it serializes to a
@@ -4647,13 +4647,15 @@ impl SourceLanguage {
             SourceLanguage::C => C_QUERY.as_str(),
             SourceLanguage::Cpp => CPP_QUERY.as_str(),
             SourceLanguage::Python => {
+                // The message can be in its own parentheses, like `logger.info(("a " "b"))`.
                 r#"
                 (
                     (expression_statement
                       (call
                         function: (_) @func
                         arguments: (argument_list .
-                          [(string) (concatenated_string) (binary_operator)] @args
+                          [(string) (concatenated_string) (binary_operator)
+                           (parenthesized_expression)] @args
                         )
                       )
                     )
@@ -4664,7 +4666,9 @@ impl SourceLanguage {
                       (call
                         function: (_) @func
                         arguments: (argument_list .
-                          (_) . [(string) (concatenated_string) (binary_operator)] @args
+                          (_) .
+                          [(string) (concatenated_string) (binary_operator)
+                           (parenthesized_expression)] @args
                         )
                       )
                     )
@@ -4707,7 +4711,8 @@ impl SourceLanguage {
                   (call
                     function: (_) @func
                     arguments: (argument_list .
-                      [(string) (concatenated_string) (binary_operator)] @args
+                      [(string) (concatenated_string) (binary_operator)
+                       (parenthesized_expression)] @args
                     )
                   )
                 )
@@ -11851,6 +11856,69 @@ def main(name, count, x):
         );
         let line = "C:\\dir x\tz";
         assert!(src_refs[2].pattern().is_match(line));
+    }
+
+    const PYTHON_PARENTHESES_SOURCE: &str = r#"
+def main(name, count, level, retry):
+    logger.debug(
+        (
+            "user %s"
+            " has %d items"
+        ),
+        name,
+        count
+    )
+    logger.log(level, ("left %s"), name)
+    logger.warning((f"no {name}"))
+    logger.info(("job %s took %d" % (name, count)))
+    logger.info(("{} is done".format(name)))
+    logger.error((  # why
+        ("nested %s")
+    ), name)
+    logger.info(("%(user)s left"), {"user": name})
+    logger.info(("again" if retry else "first"), name)
+    logger.info((name))
+    raise ValueError(("bad name " "given"))
+"#;
+
+    #[test]
+    fn test_python_parentheses() {
+        let code = CodeSource::from_string(Path::new("in-mem.py"), PYTHON_PARENTHESES_SOURCE);
+        let sif = extract_logging(&[code], &ProgressTracker::new())
+            .pop()
+            .unwrap();
+        let src_refs = &sif.log_statements;
+        let found: Vec<_> = src_refs
+            .iter()
+            .map(|s| (s.line_no, s.pattern().as_str(), s.level))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (5, r"(?s)^user (.*) has (.*) items$", LogLevel::Debug),
+                (11, r"(?s)^left (.*)$", LogLevel::Unknown),
+                (12, r"(?s)^no (.*)$", LogLevel::Warn),
+                (13, r"(?s)^job (.*) took (.*)$", LogLevel::Info),
+                (14, r"(?s)^(.*) is done$", LogLevel::Info),
+                (16, r"(?s)^nested (.*)$", LogLevel::Error),
+                (18, r"(?s)^(.*) left$", LogLevel::Info),
+                (21, r"(?s)^bad name given$", LogLevel::Unknown),
+            ]
+        );
+        assert_eq!(src_refs[0].vars, vec!["name", "count"]);
+        assert_eq!(src_refs[1].vars, vec!["name"]);
+        assert_eq!(src_refs[5].vars, vec!["name"]);
+        let values =
+            |index, line| extract_pairs("in-mem.py", PYTHON_PARENTHESES_SOURCE, index, line);
+        assert_eq!(
+            values(0, "user bob has 3 items"),
+            pairs(&[("name", "bob"), ("count", "3")])
+        );
+        assert_eq!(
+            values(3, "job sync took 5"),
+            pairs(&[("name", "sync"), ("count", "5")])
+        );
+        assert_eq!(values(6, "bob left"), pairs(&[("name", "bob")]));
     }
 
     const PYTHON_SOURCE: &str = r#"

@@ -648,6 +648,20 @@ impl<'a> SourceQuery<'a> {
                     // A Java supplier, like `log.fine(() -> "...")`.
                     outer = lambda;
                 }
+                if self.source_language == SourceLanguage::Python
+                    && kind == "parenthesized_expression"
+                    && query.capture_names()[capture.index as usize] == "args"
+                {
+                    // A message in its own parentheses, like `log.debug(("a " "b %s"), x)`.
+                    // The parentheses are the argument, so the values follow them.
+                    child = Self::python_unparenthesize(child);
+                    kind = child.kind();
+                    if !Self::is_python_string(child) && !matches!(kind, "binary_operator" | "call")
+                    {
+                        break;
+                    }
+                    args_anchor = Some(outer);
+                }
                 if query.capture_names()[capture.index as usize] == "message-call" {
                     // A message built by another call, like `fmt::format("...", x)`.
                     let Some(wrapped) = self.unwrap_message_call(child) else {
@@ -681,9 +695,11 @@ impl<'a> SourceQuery<'a> {
                 }
                 // The Java query already requires a logger, but C++ strings and calls are
                 // wrapped like this for all sorts of reasons, so only keep the ones passed to a
-                // logging call.
-                if self.source_language != SourceLanguage::Java
-                    && (outer != capture.node || child != capture.node)
+                // logging call.  Parentheses in Python do not change what a string is for.
+                if !matches!(
+                    self.source_language,
+                    SourceLanguage::Java | SourceLanguage::Python
+                ) && (outer != capture.node || child != capture.node)
                 {
                     // Strings and calls are wrapped like this for all sorts of reasons, so
                     // only keep the ones passed to a logging call or an error, like a C++
@@ -816,7 +832,7 @@ impl<'a> SourceQuery<'a> {
                     // A message that is formatted before it is logged, like `"..." % args`.
                     // Strings are built like this for all sorts of calls, so only keep the
                     // ones passed to a logging call or an exception.
-                    let leading = leading_args.get_or_insert_with(|| self.leading_args(child));
+                    let leading = leading_args.get_or_insert_with(|| self.leading_args(outer));
                     if !Self::has_level(call_name.as_deref(), leading)
                         && !call_name
                             .as_deref()
@@ -824,7 +840,7 @@ impl<'a> SourceQuery<'a> {
                     {
                         break;
                     }
-                    match self.python_expr_pattern(child, Self::has_python_format_args(child)) {
+                    match self.python_expr_pattern(child, Self::has_python_format_args(outer)) {
                         Some((pattern, args)) => {
                             concat_pattern = Some(pattern);
                             concat_args = args;
@@ -1007,14 +1023,15 @@ impl<'a> SourceQuery<'a> {
                         continuations: vec![],
                         category: None,
                     });
+                    let message = child;
                     if let Some(anchor) = args_anchor {
                         child = anchor;
                     }
                     if self.source_language == SourceLanguage::Python
-                        && matches!(child.kind(), "string" | "concatenated_string")
+                        && Self::is_python_string(message)
                     {
                         let format_args = Self::has_python_format_args(child);
-                        let (pattern, args) = self.python_pattern(child, format_args);
+                        let (pattern, args) = self.python_pattern(message, format_args);
                         // Mapping keys formatted by `logging`, like
                         // `logger.info("%(user)s left", {"user": name})`.
                         let (pattern, args) = format_args
