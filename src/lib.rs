@@ -240,7 +240,7 @@ impl Cache {
 
 /// The revision of what extraction produces, which is bumped whenever that changes.  A cache
 /// database keeps what each revision extracted separately, and only this one's are used.
-pub const CACHE_REVISION: u32 = 86;
+pub const CACHE_REVISION: u32 = 87;
 
 /// A log statement and the file it is in, which has the details shared by all of the
 /// statements in the file.  This is what the matching API returns, and it serializes to a
@@ -4084,7 +4084,7 @@ const IDENTS_KOTLIN: &[&str] = IDENTS_JAVA;
 /// The `{{` and `}}` alternatives are escaped braces, which are found so that they are not
 /// mistaken for the start or end of a placeholder.
 static RUST_PLACEHOLDER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\{\{|\}\}|\{(?:([a-zA-Z_][a-zA-Z0-9_.]*)|(\d+))?\s*(?::[^}]*)?}"#).unwrap()
+    Regex::new(r#"\{\{|\}\}|\{(?:([a-zA-Z_][a-zA-Z0-9_.]*)|([0-9]+))?\s*(?::[^}]*)?}"#).unwrap()
 });
 
 /// Other braces in an SLF4J message are literal, so a placeholder cannot contain a `{`.
@@ -4094,8 +4094,9 @@ static RUST_PLACEHOLDER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 const JAVA_LOGGER_OBJECT: &str = "log(ger)?|LOG(GER)?|[a-z0-9_]Log(ger)?$";
 /// The names that only match `JAVA_LOGGER_OBJECT` because of a word that has "log" in it, like
 /// `errorDialog`, `catalog`, or `loginService`, and not `loginLogger`, which has another "log"
-/// after that word.
-const JAVA_NOT_LOGGER_OBJECT: &str = "(([dD]ia|[cC]ata|[aA]na|[bB]ack|[pP]ro|(^|_)b|B)log|(DIA|CATA|ANA|BACK|PRO|(^|_)B)LOG|log(in|ic|on|out|o([^a-z]|$))|LOG(IN|IC|ON|OUT|O([^A-Z]|$)))([^lL]|[lL]([^oO]|[oO][^gG]))*$";
+/// after that word.  The part after the word matches any text without a "log" in it, which can
+/// end with the start of one, like the `l` in `dialogPanel`.
+const JAVA_NOT_LOGGER_OBJECT: &str = "(([dD]ia|[cC]ata|[aA]na|[bB]ack|[pP]ro|(^|_)b|B)log|(DIA|CATA|ANA|BACK|PRO|(^|_)B)LOG|log(in|ic|on|out|o([^a-z]|$))|LOG(IN|IC|ON|OUT|O([^A-Z]|$)))([^lL]|[lL]([lL]|[oO][lL])*([^lLoO]|[oO][^lLgG]))*([lL]([lL]|[oO][lL])*[oO]?)?$";
 const JAVA_LEVEL_METHODS: &str = "fine|^config$|debug|info|warn|trace|error|severe|fatal";
 
 /// The methods that are not given to the patterns for builders in the Java query, since a
@@ -4326,9 +4327,10 @@ static KOTLIN_QUERY: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// The groups are the expression in a string template, like `\{name}`, and the index of the
-/// argument for a `MessageFormat` placeholder, like `{1}` or `{0,number,#.##}`.
+/// argument for a `MessageFormat` placeholder, like `{1}` or `{0,number,#.##}`.  The index is
+/// not a `\d` since that matches digits that `parse()` does not accept.
 static JAVA_PLACEHOLDER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\\\{([^}]*)}|\{\s*(\d{1,4})\s*(?:,[^{}]*)?}|\{[^{}]*}"#).unwrap()
+    Regex::new(r#"\\\{([^}]*)}|\{\s*([0-9]{1,4})\s*(?:,[^{}]*)?}|\{[^{}]*}"#).unwrap()
 });
 
 /// A printf-style conversion, like `%-5d`, `%'.2f`, `%1$s`, or glibc's `%m`, followed by the
@@ -5723,6 +5725,7 @@ class Main {
     LOGGER.log(Level.INFO, "jul {1,number,#.##} then {0} and {1}", x, y);
     log.info(MessageFormat.format("joined {1} " + z + " and {0}", x, y));
     log.info("slf4j {} then {}", x, y);
+    log.info("arabic {١}", x);
   }
 }
 "#,
@@ -5738,6 +5741,7 @@ class Main {
                 "jul 1 then 2 and 3",
                 "joined 1 2 and 3",
                 "slf4j 1 then 2",
+                "arabic 1",
             ],
         )
         .map(|(stmt, line)| {
@@ -5760,6 +5764,8 @@ class Main {
                 vars(&[("y", "1"), ("x", "2"), ("y", "3")]),
                 vars(&[("y", "1"), ("z", "2"), ("x", "3")]),
                 vars(&[("x", "1"), ("y", "2")]),
+                // Only ASCII digits are an index.
+                vars(&[("x", "1")]),
             ]
         );
     }
@@ -5840,6 +5846,12 @@ class Main {
     dialogLog.info("Dialog {}", name);
     userLogService.error("not a logger {}", name);
     Log.info("not a logger {}", name);
+    this.dialogPanel.error("not a logger {}", name);
+    dialogModel.error("not a logger {}", name);
+    this.loginUtil.warn("not a logger {}", name);
+    LOGIN_URL.error("not a logger {}", name);
+    this.dialogHello.error("not a logger {}", name);
+    this.dialogPanelLogger.info("Panel {}", name);
   }
 }
 "#,
@@ -5865,6 +5877,7 @@ class Main {
                 ("(?s)^Audit (.*)$", LogLevel::Info, 19),
                 ("(?s)^Request (.*)$", LogLevel::Warn, 20),
                 ("(?s)^Dialog (.*)$", LogLevel::Info, 21),
+                ("(?s)^Panel (.*)$", LogLevel::Info, 29),
             ]
         );
         // The messages that are constants are resolved after extraction.
@@ -12608,6 +12621,7 @@ class Main {
     Names.getInstance(logger).info("not a logger $name")
     showDialog().error("not a logger $name")
     logger.names().info("not a logger $name")
+    loginUtil().warn("not a logger $name")
   }
 }
 "##,
