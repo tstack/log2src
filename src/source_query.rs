@@ -245,6 +245,15 @@ impl<'a> SourceQuery<'a> {
                 }
             }
         }
+        if code.info.language == SourceLanguage::Kotlin && tree.root_node().has_error() {
+            let ranges = Self::ranges_joining_catches(source);
+            if !ranges.is_empty() && parser.set_included_ranges(&ranges).is_ok() {
+                let joined = parser.parse(source, None).expect("source is parsable");
+                if Self::error_count(&joined) < Self::error_count(&tree) {
+                    tree = joined;
+                }
+            }
+        }
         let mut retval = SourceQuery {
             source,
             filename: code.filename.as_str(),
@@ -254,6 +263,47 @@ impl<'a> SourceQuery<'a> {
         };
         if code.info.language == SourceLanguage::Java {
             retval.printf_wrappers = retval.find_printf_wrappers();
+        }
+        retval
+    }
+
+    /// The ranges of a Kotlin file without the line breaks, and any comments, between a `}` and
+    /// a `catch`.  The grammar takes a line break after a `catch` block as the end of the
+    /// statement, so it cannot handle a `try` with more than one `catch` when they are on their
+    /// own lines, and the error can take the rest of the class with it.  Leaving the text out,
+    /// instead of changing it, keeps the byte offsets and the lines of the nodes the same.
+    /// Returns an empty list if there is nothing to leave out.
+    fn ranges_joining_catches(source: &str) -> Vec<TSRange> {
+        static CATCH_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\}((?:\s|//[^\n]*\n|/\*(?s:.*?)\*/)*)catch\s*\(").unwrap()
+        });
+        let mut retval = vec![];
+        let mut point = Point::new(0, 0);
+        let mut offset = 0;
+        let mut start = (0, point);
+        for caps in CATCH_REGEX.captures_iter(source) {
+            let gap = caps.get(1).unwrap();
+            if !gap.as_str().contains('\n') {
+                continue;
+            }
+            let end_point = advance_point(source, &mut point, &mut offset, gap.start());
+            retval.push(TSRange {
+                start_byte: start.0,
+                end_byte: gap.start(),
+                start_point: start.1,
+                end_point,
+            });
+            let next = advance_point(source, &mut point, &mut offset, gap.end());
+            start = (gap.end(), next);
+        }
+        if !retval.is_empty() {
+            let end_point = advance_point(source, &mut point, &mut offset, source.len());
+            retval.push(TSRange {
+                start_byte: start.0,
+                end_byte: source.len(),
+                start_point: start.1,
+                end_point,
+            });
         }
         retval
     }

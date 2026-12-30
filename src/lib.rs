@@ -240,7 +240,7 @@ impl Cache {
 
 /// The revision of what extraction produces, which is bumped whenever that changes.  A cache
 /// database keeps what each revision extracted separately, and only this one's are used.
-pub const CACHE_REVISION: u32 = 84;
+pub const CACHE_REVISION: u32 = 85;
 
 /// A log statement and the file it is in, which has the details shared by all of the
 /// statements in the file.  This is what the matching API returns, and it serializes to a
@@ -4260,48 +4260,69 @@ static JAVA_QUERY: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// The object that a method is called on, or the field that holds it, like the `logger` in
-/// `this.logger.info("...")` or `Main.logger.info("...")`.
-const KOTLIN_OBJECT_NAME: &str =
-    "[(identifier) @object-name (navigation_expression (identifier) @object-name .)]";
+/// `this.logger.info("...")` or `Main.logger.info("...")`, or the function that returns it, like
+/// `thisLogger().info("...")` or `LoggerFactory.getLogger("main").info("...")`.
+const KOTLIN_OBJECT_NAME: &str = "[
+    (identifier) @object-name
+    (navigation_expression (identifier) @object-name .)
+    (call_expression . (identifier) @object-name)
+    (call_expression . (navigation_expression (identifier) @object-name .))
+]";
+
+/// A logger from a method of its class, like the IntelliJ Platform's
+/// `Logger.getInstance(Main::class.java)`.  The class is matched by its whole name, since the
+/// name of the method does not say that it returns a logger.
+const KOTLIN_LOGGER_FACTORY: &str = "(call_expression . (navigation_expression [
+    (identifier) @object-name
+    (navigation_expression (identifier) @object-name .)
+] . (identifier) .))";
 
 static KOTLIN_QUERY: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        r#"
+    let calls_on = |object: &str, is_logger: &str| {
+        format!(
+            r#"
                     (call_expression
                         (navigation_expression
-                            {KOTLIN_OBJECT_NAME}
+                            {object}
                             (identifier) @method-name)
                         (value_arguments .
                             (value_argument . [(string_literal) (binary_expression)] @arguments))
-                        (#match? @object-name "{JAVA_LOGGER_OBJECT}")
-                        (#not-match? @object-name "{JAVA_NOT_LOGGER_OBJECT}")
+                        {is_logger}
                         (#match? @method-name "debug|info|warn|trace|error")
                     )
                     ; kotlin-logging's lazy messages, like logger.info {{ "..." }}
                     (call_expression
                         (navigation_expression
-                            {KOTLIN_OBJECT_NAME}
+                            {object}
                             (identifier) @method-name)
                         (annotated_lambda
                             (lambda_literal [(string_literal) (binary_expression)] @arguments .))
-                        (#match? @object-name "{JAVA_LOGGER_OBJECT}")
-                        (#not-match? @object-name "{JAVA_NOT_LOGGER_OBJECT}")
+                        {is_logger}
                         (#match? @method-name "debug|info|warn|trace|error")
                     )
                     ; ... with a throwable, like logger.error(e) {{ "..." }}
                     (call_expression
                         (call_expression
                             (navigation_expression
-                                {KOTLIN_OBJECT_NAME}
+                                {object}
                                 (identifier) @method-name))
                         (annotated_lambda
                             (lambda_literal [(string_literal) (binary_expression)] @arguments .))
-                        (#match? @object-name "{JAVA_LOGGER_OBJECT}")
-                        (#not-match? @object-name "{JAVA_NOT_LOGGER_OBJECT}")
+                        {is_logger}
                         (#match? @method-name "debug|info|warn|trace|error")
                     )
                 "#
-    )
+        )
+    };
+    let named_logger = format!(
+        r#"(#match? @object-name "{JAVA_LOGGER_OBJECT}")
+                        (#not-match? @object-name "{JAVA_NOT_LOGGER_OBJECT}")"#
+    );
+    calls_on(KOTLIN_OBJECT_NAME, &named_logger)
+        + &calls_on(
+            KOTLIN_LOGGER_FACTORY,
+            r#"(#match? @object-name "^Logger$")"#,
+        )
 });
 
 /// The groups are the expression in a string template, like `\{name}`, and the index of the
@@ -12485,6 +12506,104 @@ class Main {
                 ("(?s)^Audit (.*)$", LogLevel::Info, 12),
                 ("(?s)^Request (.*)$", LogLevel::Warn, 13),
             ]
+        );
+    }
+
+    /// The pattern and the line of each log statement in a Kotlin file.
+    fn kotlin_patterns(source: &str) -> Vec<(String, usize)> {
+        let code = CodeSource::from_string(Path::new("in-mem.kt"), source);
+        let sif = extract_logging(&[code], &ProgressTracker::new())
+            .pop()
+            .unwrap();
+        sif.log_statements
+            .iter()
+            .map(|s| (s.pattern().as_str().to_string(), s.line_no))
+            .collect()
+    }
+
+    #[test]
+    fn test_kotlin_logger_from_a_call() {
+        let found = kotlin_patterns(
+            r##"
+class Main {
+  fun run(name: String) {
+    thisLogger().info("This $name")
+    logger<Main>().debug { "Generic $name" }
+    fileLogger().warn(e) { "File $name" }
+    Logger.getInstance(Main::class.java).error("Instance $name", e)
+    com.intellij.openapi.diagnostic.Logger
+      .getInstance("#main")
+      .warn("Qualified $name")
+    LoggerFactory.getLogger(Main::class.java).info("Factory $name")
+    this@Main.thisLogger().info("Labeled $name")
+    names().info("not a logger $name")
+    Names.getInstance(logger).info("not a logger $name")
+    showDialog().error("not a logger $name")
+    logger.names().info("not a logger $name")
+  }
+}
+"##,
+        );
+        assert_eq!(
+            found,
+            [
+                ("(?s)^This (.*)$", 4),
+                ("(?s)^Generic (.*)$", 5),
+                ("(?s)^File (.*)$", 6),
+                ("(?s)^Instance (.*)$", 7),
+                ("(?s)^Qualified (.*)$", 10),
+                ("(?s)^Factory (.*)$", 11),
+                ("(?s)^Labeled (.*)$", 12),
+            ]
+            .map(|(pattern, line)| (pattern.to_string(), line))
+        );
+    }
+
+    #[test]
+    fn test_kotlin_catches_on_their_own_lines() {
+        let found = kotlin_patterns(
+            r#"
+class Main {
+  private val text = """é }
+    catch (this) $name"""
+
+  fun run(name: String) {
+    logger.info("Before $name")
+    try {
+      work()
+    }
+    catch (e: IOException) {
+      logger.warn("First $name", e)
+    }
+    // The other ones, é
+    catch (e: Exception) {
+      logger.warn("Second $name", e)
+    }
+    catch (e: Throwable) {
+      logger.error("Third $name", e)
+    }
+    finally {
+      logger.info("Finally $name")
+    }
+  }
+
+  fun after(name: String) {
+    logger.info("After $name")
+  }
+}
+"#,
+        );
+        assert_eq!(
+            found,
+            [
+                ("(?s)^Before (.*)$", 7),
+                ("(?s)^First (.*)$", 12),
+                ("(?s)^Second (.*)$", 16),
+                ("(?s)^Third (.*)$", 19),
+                ("(?s)^Finally (.*)$", 22),
+                ("(?s)^After (.*)$", 27),
+            ]
+            .map(|(pattern, line)| (pattern.to_string(), line))
         );
     }
 
