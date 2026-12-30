@@ -240,7 +240,7 @@ impl Cache {
 
 /// The revision of what extraction produces, which is bumped whenever that changes.  A cache
 /// database keeps what each revision extracted separately, and only this one's are used.
-pub const CACHE_REVISION: u32 = 89;
+pub const CACHE_REVISION: u32 = 90;
 
 /// A log statement and the file it is in, which has the details shared by all of the
 /// statements in the file.  This is what the matching API returns, and it serializes to a
@@ -696,7 +696,7 @@ pub struct LogCall {
 /// something like `luaL_error` raises an error and `append_info` adds text to the packet info.
 /// "info" and "message" are not counted since they are usually nouns.  The statements in a
 /// family that fails the check have their level changed to `Unknown` and their category changed
-/// to `MessageCategory::Other`.
+/// to `MessageCategory::Other`, except for the Linux kernel's prints, like `dev_info`.
 ///
 /// The statements are paired with whether their level came from an argument.  Pruning can be
 /// done again, like after a file changes, since each statement starts again from the level it
@@ -839,6 +839,9 @@ fn prune_log_calls_with(
     // The level from the name of each call, which only needs to be computed once per name.
     let mut name_levels: HashMap<String, Option<LogLevel>> = HashMap::new();
     let mut log_calls: BTreeMap<String, LogCall> = BTreeMap::new();
+    // The Linux kernel's own calls, like `dev_info`, which are logging even if the source does
+    // not use enough levels to show it, like a single driver.
+    let mut kernel_prints: HashSet<String> = HashSet::new();
     for (stmt, language, from_arg) in stmts.iter_mut() {
         if !*from_arg {
             // Start from the extracted level, since one from an earlier pruning might have come
@@ -872,6 +875,12 @@ fn prune_log_calls_with(
         }
         if stmt.level == LogLevel::Unknown {
             continue;
+        }
+        if (language.is_c_family() || *language == SourceLanguage::Rust)
+            && source_ref::is_kernel_print(call_name)
+            && !kernel_prints.contains(call_name)
+        {
+            kernel_prints.insert(call_name.to_string());
         }
         if !log_calls.contains_key(call_name) {
             log_calls.insert(
@@ -909,9 +918,10 @@ fn prune_log_calls_with(
         .map(|(family, _)| family.to_string())
         .collect();
     for (call_name, log_call) in log_calls.iter_mut() {
-        // A macro that is shown to be logging still counts in its family, but is not pruned
-        // with it.
-        let logging = macro_levels.get(call_name).is_some_and(|ml| ml.logging);
+        // A macro that is shown to be logging, or a kernel print, still counts in its family,
+        // but is not pruned with it.
+        let logging = kernel_prints.contains(call_name)
+            || macro_levels.get(call_name).is_some_and(|ml| ml.logging);
         log_call.pruned = !logging
             && log_call
                 .family
@@ -2543,7 +2553,7 @@ fn content_key(stmt: &Statement) -> u64 {
         &stmt.text,
         &stmt.segments,
         &stmt.choices,
-        &stmt.kinds,
+        (&stmt.kinds, stmt.element_specs),
         (&stmt.args, &stmt.arg_kinds, &stmt.vars, &stmt.var_kinds),
         stmt.level,
         stmt.category,
@@ -2566,7 +2576,7 @@ pub(crate) fn match_signature(kind: StatementKind, stmt: &Statement) -> u64 {
         &stmt.text,
         &stmt.segments,
         &stmt.choices,
-        &stmt.kinds,
+        (&stmt.kinds, stmt.element_specs),
         (&stmt.args, &stmt.arg_kinds, &stmt.vars, &stmt.var_kinds),
         stmt.quality,
     );
@@ -4617,8 +4627,51 @@ static CPP_QUERY: LazyLock<String> = LazyLock::new(|| {
 const PYTHON_MESSAGE: &str = "(string) (concatenated_string) (binary_operator) \
      (parenthesized_expression) (conditional_expression)";
 
+/// The Python queries for a call that takes the level before the message, for functions whose
+/// name matches `func` and nodes for the level that match `level`.
+fn python_level_first_query(func: &str, level: &str) -> String {
+    format!(
+        r#"
+                ; `logger.log(logging.WARNING, "...")`
+                (
+                    (expression_statement
+                      (call
+                        function: (_) @func
+                        arguments: (argument_list . (comment)* .
+                          {level} . (comment)* .
+                          [{PYTHON_MESSAGE}] @args
+                        )
+                      )
+                    )
+                    (#match? @func "(^|\\.){func}$")
+                )
+                ; `logging.log(logging.INFO, "{{}} done".format(name))`
+                (
+                    (expression_statement
+                      (call
+                        function: (_) @func
+                        arguments: (argument_list . (comment)* .
+                          {level} . (comment)* .
+                          (call
+                            function: (attribute
+                              object: [(string) (concatenated_string)]
+                              attribute: (identifier) @_format)) @args
+                        )
+                      )
+                    )
+                    (#eq? @_format "format")
+                    (#match? @func "(^|\\.){func}$")
+                )
+"#
+    )
+}
+
 /// A comment can come before the message, like `logger.error(  # type: ignore`.
 static PYTHON_QUERY: LazyLock<String> = LazyLock::new(|| {
+    // A class's own `_log()` can take the message first, so a string in front of another one is
+    // the message, like in `self._log("Running %s", "setup")`, and not the level.
+    let level_first = python_level_first_query("log", "(_)")
+        + &python_level_first_query("_log", "[(attribute) (identifier) (integer)]");
     format!(
         r#"
                 (
@@ -4630,19 +4683,6 @@ static PYTHON_QUERY: LazyLock<String> = LazyLock::new(|| {
                         )
                       )
                     )
-                )
-                ; `logger.log(logging.WARNING, "...")`
-                (
-                    (expression_statement
-                      (call
-                        function: (_) @func
-                        arguments: (argument_list . (comment)* .
-                          (_) . (comment)* .
-                          [{PYTHON_MESSAGE}] @args
-                        )
-                      )
-                    )
-                    (#match? @func "(^|\\.)log$")
                 )
                 ; `logger.info("{{}} done".format(name))`
                 (
@@ -4659,23 +4699,7 @@ static PYTHON_QUERY: LazyLock<String> = LazyLock::new(|| {
                     )
                     (#eq? @_format "format")
                 )
-                ; `logging.log(logging.INFO, "{{}} done".format(name))`
-                (
-                    (expression_statement
-                      (call
-                        function: (_) @func
-                        arguments: (argument_list . (comment)* .
-                          (_) . (comment)* .
-                          (call
-                            function: (attribute
-                              object: [(string) (concatenated_string)]
-                              attribute: (identifier) @_format)) @args
-                        )
-                      )
-                    )
-                    (#eq? @_format "format")
-                    (#match? @func "(^|\\.)log$")
-                )
+                {level_first}
                 ; an exception, like `raise ValueError(f"...")`
                 (raise_statement
                   (call
@@ -8803,6 +8827,50 @@ void report(const char *first, const char *second) {
         assert_eq!(match_c_message(&matcher, "Written by Linus Torvalds"), None);
     }
 
+    /// A `{:02x}` in C++ or Rust can print more than one number, like the elements of a list.
+    #[test]
+    fn test_match_element_specs() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            temp_dir.path().join("dump.cpp"),
+            r#"void dump(const std::vector<int> &v, int n)
+{
+    spdlog::info("payload bytes: {:02x}", fmt::join(v, " "));
+    spdlog::info("item ids {:d} done", fmt::join(v, ", "));
+    spdlog::info("{:d} by {:d}", n, n);
+    spdlog::info("ratios {:.2e}", fmt::join(v, ", "));
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.path().join("session.rs"),
+            r#"fn open(id: Uuid) {
+    info!("session id {:x} opened", id);
+}
+"#,
+        )
+        .unwrap();
+        let matcher = matcher_for(temp_dir.path());
+        let value_of = |msg: &str| {
+            match_c_message(&matcher, msg)
+                .map(|(line_no, vars, _)| (line_no, vars.into_iter().map(|var| var.1).join("|")))
+        };
+        let found = |line_no: usize, value: &str| Some((line_no, value.to_string()));
+        assert_eq!(value_of("payload bytes: 0a"), found(3, "0a"));
+        assert_eq!(value_of("payload bytes: 0a 0b ff"), found(3, "0a 0b ff"));
+        assert_eq!(value_of("item ids 1, -2, 3 done"), found(4, "1, -2, 3"));
+        assert_eq!(
+            value_of("ratios 1.50e-01, 2.00e+00"),
+            found(6, "1.50e-01, 2.00e+00")
+        );
+        let id = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+        assert_eq!(value_of(&format!("session id {id} opened")), found(2, id));
+        // Words are still not numbers.
+        assert_eq!(value_of("Written by Linus Torvalds"), None);
+        assert_eq!(value_of("item ids are all done"), None);
+    }
+
     #[test]
     fn test_match_explains_rest_of_message() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -12353,6 +12421,60 @@ def main(title, migrating, msg, x):
         );
     }
 
+    /// A class's own `_log()` is logging, and what it puts in front of the message is a prefix.
+    #[test]
+    fn test_python_log_method() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let source = r#"
+class Script:
+    def run(self, what):
+        self._log("Running %s", what, level=logging.DEBUG)
+        self._login("Welcome back %s", what)
+        self._log(logging.WARNING, "Level first %s", what)
+        self._log(logging.ERROR, "Formatted {}".format(what))
+        self._log("Stage %s", "a literal value")
+
+    def _log(self, msg, *args, level=logging.INFO):
+        msg = f"%s: {msg}"
+        self._logger.log(level, msg, self.name, *args)
+"#;
+        fs::write(temp_dir.path().join("script.py"), source).unwrap();
+        let matcher = matcher_for(temp_dir.path());
+        let find = |msg| {
+            let log_ref = LogRefBuilder::new().with_body(Some(msg)).build(msg);
+            let mapping = matcher.match_log_statement(&log_ref, &LogMatchOptions::default())?;
+            Some((
+                mapping.src_ref?.line_no,
+                mapping.prefix.map(str::to_string),
+                mapping.variables,
+            ))
+        };
+        let (line, prefix, variables) = find("lights: Running script sequence").unwrap();
+        assert_eq!((line, prefix.as_deref()), (4, Some("lights")));
+        assert_eq!(variables.len(), 1);
+        assert_eq!(variables[0].value, "script sequence");
+        assert!(find("Welcome back bob").is_none());
+        assert_eq!(find("Level first bob").unwrap().0, 6);
+        assert_eq!(find("Formatted bob").unwrap().0, 7);
+        assert_eq!(find("Stage a literal value").unwrap().0, 8);
+        // The value for the message is not a message.
+        assert!(find("a literal value").is_none());
+        let levels: Vec<(usize, LogLevel)> = matcher
+            .statements()
+            .map(|src_ref| (src_ref.line_no, src_ref.level))
+            .filter(|(line_no, _)| (6..=8).contains(line_no))
+            .sorted()
+            .collect();
+        assert_eq!(
+            levels,
+            vec![
+                (6, LogLevel::Warn),
+                (7, LogLevel::Error),
+                (8, LogLevel::Unknown)
+            ]
+        );
+    }
+
     #[test]
     fn test_python_comment_before_message() {
         let source = r#"
@@ -14219,6 +14341,42 @@ void dissect(void) {
                 ("\"ws wrapped message\"", LogLevel::Warn, Log),
             ]
         );
+    }
+
+    /// The kernel's prints are logging even when a driver only uses one of them.
+    #[test]
+    fn test_prune_keeps_kernel_prints() {
+        for call in ["dev_info", "dev_err", "netdev_dbg"] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            fs::write(
+                temp_dir.path().join("sensor.c"),
+                format!(
+                    r#"void probe(struct device *dev, int irq)
+{{
+    {call}(dev, "sensor ready on irq %d\n", irq);
+    widget_error(dev, "widget text %d", irq);
+}}
+"#
+                ),
+            )
+            .unwrap();
+            let matcher = matcher_for(temp_dir.path());
+            let categories: Vec<(usize, MessageCategory)> = matcher
+                .statements()
+                .map(|src_ref| (src_ref.line_no, src_ref.category))
+                .sorted()
+                .collect();
+            assert_eq!(
+                categories,
+                vec![(3, MessageCategory::Log), (4, MessageCategory::Other)],
+                "{call}"
+            );
+            assert_eq!(
+                match_c_message(&matcher, "sensor ready on irq 5").map(|found| found.0),
+                Some(3),
+                "{call}"
+            );
+        }
     }
 
     #[test]

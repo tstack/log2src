@@ -445,8 +445,9 @@ impl MessageCategory {
             // The other Java calls with a message are methods of a builder, like the `append`
             // in `new StringBuilder().append("...")`.
             SourceLanguage::Python | SourceLanguage::Java => match Self::short_call_name(src_ref) {
-                // a level that is not known until runtime, like `logger.log(lvl, "...")`
-                "log" => MessageCategory::Log,
+                // a level that is not known until runtime, like `logger.log(lvl, "...")`, or a
+                // class's own method that adds to the message, like `self._log("...")`
+                "log" | "_log" => MessageCategory::Log,
                 _ => MessageCategory::Other,
             },
             // The Kotlin query only finds calls on a logger.
@@ -705,6 +706,10 @@ pub struct Statement {
     pub(crate) var_kinds: Vec<ValueKind>,
     /// The kind of value expected for each placeholder based on its format spec.
     pub(crate) kinds: Vec<ValueKind>,
+    /// True if `kinds` came from specs that a type can apply to each of its elements, like
+    /// `{:02x}` for a `fmt::join()` in C++ or a `Uuid` in Rust, so a value can have several
+    /// numbers in it.
+    pub(crate) element_specs: bool,
     /// The regexes in `pattern` for the literal text before, between, and after the
     /// placeholders.
     pub(crate) segments: Vec<String>,
@@ -792,6 +797,8 @@ struct MessageMatcher {
     quality: Quality,
     args: Vec<FormatArgument>,
     kinds: Vec<ValueKind>,
+    /// See `Statement::element_specs`.
+    element_specs: bool,
     segments: Vec<String>,
     plain: Vec<bool>,
 }
@@ -845,6 +852,7 @@ impl Statement {
             mut args,
             quality,
             kinds,
+            element_specs,
             segments,
             plain,
         }) = build_any_matcher(result.raw, &unquoted, code.info.language)
@@ -876,6 +884,7 @@ impl Statement {
                 vars: vec![],
                 var_kinds: vec![],
                 kinds,
+                element_specs,
                 segments,
                 choices: vec![],
                 plain,
@@ -931,6 +940,7 @@ impl Statement {
             args,
             quality,
             kinds,
+            element_specs,
             segments,
             plain: _,
         } = build_matcher(false, &text, SourceLanguage::Java)?;
@@ -960,6 +970,7 @@ impl Statement {
             vars: message_ref.vars.clone(),
             var_kinds: message_ref.var_kinds.clone(),
             kinds,
+            element_specs,
             segments,
             choices: vec![],
             plain: vec![],
@@ -1047,6 +1058,7 @@ impl Statement {
             vars: vec![],
             var_kinds: vec![],
             kinds: self.kinds.clone(),
+            element_specs: self.element_specs,
             segments: self.segments.clone(),
             choices: self.choices.clone(),
             plain: vec![],
@@ -1084,6 +1096,7 @@ impl Statement {
             args,
             quality,
             kinds,
+            element_specs,
             segments,
             plain: _,
         } = build_matcher(false, &message, language)?;
@@ -1092,6 +1105,7 @@ impl Statement {
             arg_kinds: vec![ValueKind::Any; args.len()],
             args,
             kinds,
+            element_specs,
             segments,
             choices: vec![],
             vars: self.vars.clone(),
@@ -1141,6 +1155,7 @@ impl Statement {
             args: matcher_args,
             quality,
             kinds,
+            element_specs,
             segments,
             plain: _,
         } = build_matcher(false, &message, language)?;
@@ -1155,6 +1170,7 @@ impl Statement {
             args,
             arg_kinds,
             kinds,
+            element_specs,
             segments,
             choices: vec![],
             vars: self.vars.clone(),
@@ -1269,6 +1285,7 @@ impl Statement {
             args,
             arg_kinds,
             kinds,
+            element_specs: self.element_specs || inner.element_specs,
             segments,
             choices,
             call_chain: splice.frames.clone(),
@@ -1365,6 +1382,7 @@ impl Statement {
             args,
             arg_kinds,
             kinds,
+            element_specs: self.element_specs || conts.iter().any(|cont| cont.element_specs),
             segments,
             choices,
             continuations,
@@ -1623,7 +1641,10 @@ impl Statement {
         }
         let fits = |values: &[Range<usize>]| {
             std::iter::zip(values, &self.kinds).all(|(range, kind)| {
-                *kind == ValueKind::Any || kind.value_range(&text[range.clone()]).is_some()
+                let value = &text[range.clone()];
+                *kind == ValueKind::Any
+                    || kind.value_range(value).is_some()
+                    || (self.element_specs && kind.fits_elements(value))
             })
         };
         if fits(&values) {
@@ -1757,6 +1778,7 @@ fn build_matcher(raw: bool, text: &str, language: SourceLanguage) -> Option<Mess
 fn build_any_matcher(raw: bool, text: &str, language: SourceLanguage) -> Option<MessageMatcher> {
     let mut args = Vec::new();
     let mut kinds = Vec::new();
+    let mut element_specs = false;
     let mut segments = Vec::new();
     let mut plain = Vec::new();
     let mut last_end = 0;
@@ -1791,11 +1813,15 @@ fn build_any_matcher(raw: bool, text: &str, language: SourceLanguage) -> Option<
         quality += literal_quality(&subtext);
         pattern.push_str(subtext.as_str());
         segments.push(subtext);
-        // The kind of value is only used to split the values, so a value that does not look
-        // like the format spec, such as a date for `{:%Y-%m-%d}`, still matches.
+        // The pattern does not depend on the kind of value, which is used to split the values
+        // and, in `Statement::values_fit_kinds()`, to turn down ones that do not look like it.
         pattern.push_str(ANY_CAPTURE);
         last_group_end = pattern.len();
-        kinds.push(ValueKind::from_placeholder(language, placeholder.as_str()));
+        let kind = ValueKind::from_placeholder(language, placeholder.as_str());
+        element_specs |= kind != ValueKind::Any
+            && (language.is_c_family() || language == SourceLanguage::Rust)
+            && placeholder.as_str().starts_with('{');
+        kinds.push(kind);
         plain.push(matches!(placeholder.as_str(), "%s" | "{}"));
         args.push(arg);
     }
@@ -1824,6 +1850,7 @@ fn build_any_matcher(raw: bool, text: &str, language: SourceLanguage) -> Option<
         quality,
         args,
         kinds,
+        element_specs,
         segments,
         plain,
     })
@@ -1831,7 +1858,7 @@ fn build_any_matcher(raw: bool, text: &str, language: SourceLanguage) -> Option<
 
 /// Check if a call is one of the Linux kernel's prints, which can be continued by a
 /// `pr_cont()`, like `printk`, `pr_info`, or `dev_warn`.
-fn is_kernel_print(call_name: &str) -> bool {
+pub(crate) fn is_kernel_print(call_name: &str) -> bool {
     call_name == "printk"
         || ["pr_", "dev_", "netdev_"].iter().any(|prefix| {
             call_name

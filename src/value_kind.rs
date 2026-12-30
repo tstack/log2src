@@ -487,6 +487,22 @@ impl ValueKind {
             .captures(text)
             .map(|caps| caps.get(1).unwrap().range())
     }
+
+    /// Check if `text` could be the elements of a list, or the parts of an ID, that were each
+    /// printed as this kind, like `0a 0b ff`, `[1, 2]`, or `67e55044-10b1`, whatever the
+    /// punctuation between them is.
+    pub(crate) fn fits_elements(&self, text: &str) -> bool {
+        // A sign or decimal point is part of a number, unless the number is not one with it.
+        text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .filter(|word| !word.is_empty())
+            .all(|word| {
+                self.value_range(word).is_some()
+                    || word
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|part| !part.is_empty())
+                        .all(|part| self.value_range(part).is_some())
+            })
+    }
 }
 
 static INTEGER_TYPE_REGEX: LazyLock<Regex> = LazyLock::new(|| {

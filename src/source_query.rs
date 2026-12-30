@@ -1456,13 +1456,14 @@ impl<'a> SourceQuery<'a> {
 
     /// Check if an argument of a Python logging call can be its message, instead of a value for
     /// the message in front of it, like the `name` in `log.info("Exported %s", name)`.  The
-    /// methods of `logging` take the message first, or after the level for `log()`.  Any other
+    /// methods of `logging` take the message first, or after the level for `log()`, and so
+    /// can a class's own `_log()`.  Any other
     /// function that logs, like `log_error(code, msg)`, can take it anywhere.
     fn is_python_log_message(arg: Node, call_name: &str) -> bool {
         let last_position = match call_name.rsplit('.').next().unwrap_or(call_name) {
             "debug" | "info" | "warning" | "warn" | "error" | "exception" | "critical"
             | "fatal" | "trace" => 0,
-            "log" => 1,
+            "log" | "_log" => 1,
             _ => return true,
         };
         let mut position = 0;

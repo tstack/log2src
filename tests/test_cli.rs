@@ -154,6 +154,31 @@ fn match_message_with_start() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// An update that can't save anything fails, but a command that only uses the cache does not.
+#[test]
+fn cache_update_unwritable() -> Result<(), Box<dyn std::error::Error>> {
+    let mut path = common_settings::CommandGuard::new("cache")?;
+    path.arg("path");
+    let location = String::from_utf8(path.cmd.output()?.stdout)?;
+    let location = Path::new(location.trim_end());
+    assert!(location.starts_with(path.home_path()));
+    // A file where the directory should be can't be written to, even by root.
+    std::fs::create_dir_all(location.parent().unwrap())?;
+    std::fs::write(location, "in the way")?;
+
+    for args in [&["update"][..], &["update", "--no-cache"]] {
+        let mut update = path.sibling("cache")?;
+        update.args(args).arg("-d").arg("examples");
+        let output = update.output()?;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(String::from_utf8(output.stderr)?.contains("failed to "));
+    }
+    let mut statements = path.sibling("statements")?;
+    statements.arg("-d").arg("examples");
+    assert!(statements.output()?.status.success());
+    Ok(())
+}
+
 /// Clearing a source also removes its database from a build with another layout of the tables,
 /// which this build can't read.
 #[test]

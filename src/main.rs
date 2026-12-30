@@ -416,13 +416,23 @@ fn build_log_matcher(
             .into_diagnostic()?;
     }
 
-    let cache_open_res = Cache::open();
-    if verbose && cache_mode != CacheMode::Disabled && cache_open_res.is_err() {
-        eprintln!("Could not find cache directory, will not cache source trees");
-    }
-    let cache = cache_open_res
-        .ok()
-        .filter(|_| cache_mode != CacheMode::Disabled);
+    // Saving is all that is wanted in these modes, so not being able to is an error, while the
+    // other modes can do without the cache.
+    let must_save = matches!(cache_mode, CacheMode::ForceWrite | CacheMode::Rebuild);
+    let cache = if cache_mode == CacheMode::Disabled {
+        None
+    } else {
+        match Cache::open() {
+            Ok(cache) => Some(cache),
+            Err(err) if must_save => return Err(err.into()),
+            Err(err) => {
+                if verbose {
+                    eprintln!("{:?}", Report::new(err));
+                }
+                None
+            }
+        }
+    };
 
     let load_from = cache.as_ref().filter(|_| cache_mode != CacheMode::Rebuild);
     let mut summary = log_matcher.refresh(load_from, tracker);
@@ -443,10 +453,13 @@ fn build_log_matcher(
         return Err(LogError::NoLogStatements.into());
     }
 
-    if summary.changes() > 0 || matches!(cache_mode, CacheMode::ForceWrite | CacheMode::Rebuild) {
+    if summary.changes() > 0 || must_save {
         if let Some(cache) = &cache {
             let res = log_matcher.cache_to(cache, tracker);
             if let Err(err) = res {
+                if must_save {
+                    return Err(err.into());
+                }
                 eprintln!("{:?}", Report::new(err));
             }
         }
